@@ -1,34 +1,43 @@
 extends Node3D
-## M2.4.2 demonstration: the motorcycle assembly (six rigid bodies, four free hinges, the fork's prismatic joint with a spring-damper
-## and finite travel, the rear spring-damper) under GRAVITY on a flat static ground plane (y = 0), built by MotorcycleBuilder from the
-## ILLUSTRATIVE prototype parameters (not a real motorcycle) with MotorcyclePrototype.config_with_tires(). Each wheel touches the plane
-## through one TireGroundContact: the generic unilateral normal response plus a deliberately simple tyre model (longitudinal and lateral slip,
-## combined-slip friction ellipse, rolling resistance) that is the ONLY owner of the tangential force (no generic Coulomb friction on top).
-## Tyre values are illustrative prototype parameters, NOT measured tyre data. Nothing is positioned by hand: the scene only advances the
+## Motorcycle demonstration and diagnostic scene (M2.4.2, patch contact since M2.5.3 Stage D): the motorcycle assembly (six rigid bodies, four free
+## hinges, the fork's prismatic joint with a spring-damper and finite travel, the rear spring-damper) under GRAVITY on a flat static ground plane
+## (y = 0), built by MotorcycleBuilder from the ILLUSTRATIVE prototype parameters (not a real motorcycle) with
+## MotorcyclePrototype.config_with_patches(). Each wheel carries its OWN distributed finite-width contact patch (TirePatchNormalSupport, one
+## aggregate constraint per wheel, registered by the builder INSTEAD of a one-point contact): TireGeometry (per-tyre width and crown radius)
+## supplies the finite-width physical surface, the normal support is spread over the physically compressed tread samples (compliant, area
+## weighted), and the existing tyre model (longitudinal and lateral slip, combined-slip friction ellipse, rolling resistance) stays the ONLY owner
+## of the aggregate tangential traction and rolling resistance of that wheel (no generic Coulomb friction, no per-sample traction).
+## Tyre and patch values are illustrative prototype parameters, NOT measured tyre data. Nothing is positioned by hand: the scene only advances the
 ## world with the fixed-step accumulator and renders PUBLISHED state; it never writes physical state.
+## A wheel WITHOUT a patch specification (not the case in this scene's configuration, but supported by the assembly and by this scene's reporting
+## code) keeps the legacy one-point contact (TireGroundContact / WheelGroundContact) and its one-point reporting, selected per wheel.
 ##
 ## PHYSICAL MODEL vs USER INPUT (M2.5.2). The physical model is everything the world integrates by itself: bodies, joints, suspension, the
-## tyre contacts and the PHYSICAL COLLISION BOXES of the four structural bodies (chassis, steering assembly, fork slider, swingarm), which
-## touch the ground through eight corner contacts each (generic ContactConstraint); the wheels have none (the tyre contact is their only
+## tyre contact patches and the PHYSICAL COLLISION BOXES of the four structural bodies (chassis, steering assembly, fork slider, swingarm), which
+## touch the ground through eight corner contacts each (generic ContactConstraint); the wheels have none (the tyre patch is their only
 ## ground contact). The only input is the basic direct control component (MotorcycleControls, a force provider evaluated at every fixed
 ## step) that this scene feeds with normalized inputs read from the keyboard: W / Up throttle (axle torque on the rear wheel), S / Down
 ## brake (opposing torque on both wheels), A / Left and D / Right steering (steering-hinge motor, limited torque and angle). Releasing a
 ## key returns that input to zero (no torque; the steering motor then holds the steering rate at zero). It is NOT an engine, clutch,
 ## gearbox, drivetrain, brake system, rider or controller: no PID, no balancing, no countersteering.
 ##
-## NOT a ride, NOT self-balancing, NOT a complete tyre model: a riderless motorcycle on two narrow point contacts is not stable in roll.
-## The scene starts exactly symmetric, so it stands in a knife-edge balance until a disturbance (steering input, numerical noise) topples it;
-## it then falls onto its structural boxes, which can touch the ground. That is expected behaviour, not a defect.
+## NOT a ride, NOT self-balancing, NOT a complete tyre model: the patch is a compliant rigid-wheel contact model, not a deformable or empirical tyre,
+## and it is not a roll-stability model (it only gives the contact its finite-width lateral lever arm); a riderless motorcycle has no rider, controller
+## or stabilizer, and no sustained upright behaviour is claimed. If it topples it falls onto its structural boxes, which can touch the ground. That is
+## expected behaviour, not a defect.
 ##
 ## Colors: chassis blue-grey, steering assembly orange, fork slider cyan, swingarm green, front wheel red, rear wheel yellow; wheels carry
 ## a contrasting spoke bar and valve marker so their rotation is visible; the dark slab is the ground plane. Contact markers (spheres at
-## each wheel's lowest point, derived from the published pose): GREEN = touching (|gap| < 0.1 mm or penetrating), ORANGE = separated.
+## each wheel's lowest point, derived from the interpolated published pose): for a PATCHED wheel the finite-width lowest point
+## (TireGeometry.lowest_point with the patch's configured geometry), GREEN only while the patch is in AGGREGATE PHYSICAL contact, ORANGE otherwise
+## (geometric proximity alone is not contact); for a wheel without a patch the circular lowest point, GREEN = touching (|gap| < 0.1 mm or
+## penetrating), ORANGE = separated.
 ## Overlay: magenta/cyan crosses are the two anchors of each constraint (hinges and contacts). The label lists, per tyre, the signed gap,
-## the normal load (last step's normal impulse / dt, read-only), the tyre slips, the longitudinal and lateral tyre force, the
+## the normal load (last step's normal impulse / dt, read-only), the tyre slips (patched wheel: at the patch's centre of pressure, only while the aggregate contact is valid; otherwise "slip n/a"), the longitudinal and lateral tyre force, the
 ## friction-ellipse utilisation and the rolling-resistance moment, and the number of active box-ground corner contacts per body.
 ## Keys: W/Up throttle, S/Down brake, A/Left steer left, D/Right steer right, Space pause/resume, N single step (paused), R reset,
 ## L local axes, C COM markers, J anchors, G wireframe (off by default): the PHYSICAL collision boxes (the same MotorcycleCollisionBox objects that generate the
-## box-ground contacts) in white, plus the finite-width tyre surfaces (front green, rear violet; geometry only, no wheel box), mouse drag orbit, wheel zoom.
+## box-ground contacts) in white, plus the finite-width tyre surfaces (front green, rear violet; geometry only, no wheel box), P contact-patch samples (candidates dim, active bright; read-only), mouse drag orbit, wheel zoom.
 
 const TireGeometry = preload("res://Simulation/Motorcycle/tire_geometry.gd")
 const SimWorld = preload("res://Simulation/Core/sim_world.gd")
