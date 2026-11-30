@@ -10,11 +10,11 @@ A milestone being listed here is **not** authorization to start it: work begins 
 **Objective:** build the motorcycle as independent rigid bodies coupled only through M1 joints and contacts: chassis, steering/fork, swingarm, wheels,
 suspension, tire model and drivetrain. M1 (generic joints, contacts, split-impulse stabilization) is complete and accepted; its history is in Git.
 
-**Current milestone: M2.5.3 — Distributed finite-width tire contact patch. Implementation delivered through Stages A–E; formal milestone acceptance is pending (user decision).**
-- **Completed:** M2.5.2 (merged, PR #19). M2.5.3 Stages A–D are merged and accepted: Stage A, deterministic finite-width tyre surface sampling (PR #20); Stage B, area-weighted compliant normal support (PR #21); Stage C, tyre-force integration on the patch (PR #25; PR #23 and PR #24 were closed without merging); Stage D, motorcycle builder integration with transactional registration, the patch debug view and the scene diagnostics correction (PR #26). Stage E, regression, documentation and final reconciliation, is delivered in PR #27 and awaits review and merge; it adds no physics.
-- **Result:** every wheel with a `MotorcycleTirePatchSpec` carries its own distributed finite-width contact patch (`TirePatchNormalSupport`) instead of the one-point contact; a wheel without a specification keeps the legacy one-point contact. Not part of M2.5.3 and not started: relaxation length, empirical tyre models, drivetrain, rider, controllers, any roll-stability model.
-- **Remaining in M2.5.3:** the review and merge of PR #27 (Stage E), then the user's formal acceptance of the milestone. Implementation delivery, PR merge and acceptance are separate facts.
-- **Next authorized work boundary:** none until the user decides on M2.5.3 acceptance and assigns further work (the rows after M2.5.3 below). Nothing further starts without an explicit user assignment.
+**Current milestone: M2.5.4 — Runtime performance optimization (physics-preserving). Stage A (profiling-only baseline) is accepted; Stage B (tire contact-patch performance) is implemented with two retained optimizations (E1, E2) and delivered for review; no further stage is authorized.**
+- **Completed:** M2.5.3 (distributed finite-width tire contact patch) is complete and accepted by the user (stated in the M2.5.4 assignments); its Stages A–D and Stage E are merged (Stage E as PR #27). M2.5.4 Stage A produced a profiling baseline and no code change.
+- **Stage B (delivered, awaiting review):** two independent optimizations of the tyre sampling path, each retained only after its own benchmark gate — E1, loop invariants hoisted out of `TirePatchSampler.sample()`; E2, `TirePatchSampler.sample_compressed()` used by `TirePatchNormalSupport._update_rows()` so that no per-sample record is built for samples that cannot become rows. Both are bit-identical to the M2.5.3 implementation; results and method: `PROJECT_STATE.md` and `TESTING.md`. E3 (row-building loop) was investigated and closed without implementation; E4 (sampler traversal) is only proposed.
+- **Remaining:** the user's review of Stage B. Stage C (solver iteration optimization: existing `ConstraintRow` processing, solver iteration loops and dispatch; no physics substeps, fixed timestep unchanged), E4 and any other stage need a separate explicit assignment; none is authorized.
+- **Next authorized work boundary:** none. Nothing further starts without an explicit user assignment.
 
 What exists and how it was verified: `PROJECT_STATE.md`.
 
@@ -30,19 +30,18 @@ What exists and how it was verified: `PROJECT_STATE.md`.
 | M2.5.1 Finite-width tire geometry (motorcycle-specific tyre cross-section, lowest point against a plane with camber, per-wheel configuration; geometry only), with M2.5.1.1 validation hardening | Implemented, accepted and merged (PR #17) |
 | M2.5.1.2 Toggleable geometry wireframe (presentation only: oriented body boxes and finite-width tyre surfaces, key G), with M2.5.1.2.1 runtime box-dimension refresh | Implemented, accepted and merged (PR #18); explicitly authorized increment, not a physics milestone; its tyre-surface and visual-size box views were replaced in M2.5.2 |
 | M2.5.2 Motorcycle collision geometry and basic controls (oriented-box ground contacts for chassis, steering assembly, fork slider and swingarm through the generic contact; wheels keep tyre contact only; estimated per-part masses; direct throttle / brake / steering inputs replacing the test torque toggles; wireframe of the physical boxes) | Implemented, accepted and merged (PR #19) |
-| M2.5.3 Distributed finite-width tire contact patch (per-wheel patch constraint with compliant sample normal support, aggregate contact state for the existing tyre model, front/rear independence, builder integration, debug view, scene diagnostics) | Implementation delivered (Stages A–E); formal acceptance pending. Stages A–D merged and accepted (PR #20, #21, #25, #26); Stage E delivered in PR #27, awaiting review and merge |
+| M2.5.3 Distributed finite-width tire contact patch (per-wheel patch constraint with compliant sample normal support, aggregate contact state for the existing tyre model, front/rear independence, builder integration, debug view, scene diagnostics) | Complete and accepted by the user. Stages A–D merged (PR #20, #21, #25, #26); Stage E merged (PR #27) |
+| M2.5.4 Runtime performance optimization (profiling baseline, then physics-preserving optimization with a benchmark and equivalence gate per change) | In progress. Stage A (profiling only) accepted. Stage B (tire contact-patch sampling, E1 and E2) delivered, awaiting review. Stage C and later: not authorized |
 | Further tire/rolling interaction (listed earlier as M2.5.4; scope to be defined by the user) | Not started — not authorized |
 | M2.6 Powertrain interaction (engine, clutch, gearbox, final drive) | Not started — not authorized |
 | Integrated M2 validation | Not started — not authorized |
 
-Remaining work in M2.5.3, in the established order:
-- Stage A — deterministic finite-width tyre surface sampling: merged and accepted (PR #20).
-- Stage B — area-weighted compliant normal support: merged and accepted (PR #21).
-- Stage C — tyre-force integration: merged and accepted (PR #25; PR #23 and PR #24 were closed without merging).
-- Stage D — motorcycle builder integration and transactional registration: merged and accepted (PR #26).
-- Stage E — regression, documentation and final reconciliation: delivered in PR #27 (documentation and scene-header reconciliation, no physics change); awaiting review and merge.
+M2.5.4 stages, in the order the user assigned them:
+- Stage A — profiling-only baseline: accepted (no code change).
+- Stage B — tire contact-patch performance: E1 and E2 retained and delivered for review; E3 closed without implementation (expected gain within benchmark noise); E4 proposed, not authorized.
+- Stage C — Solver iteration optimization (existing `ConstraintRow` processing, solver iteration loops and dispatch; it adds no physics substeps and does not change the fixed simulation timestep): not authorized. Further stages: scope defined by the user.
 
-After M2.5.3 the remaining M2 work is the rows after it in the table; their scope is the user's decision. A milestone or stage listed here is **not** authorization to start it:
+After M2.5.4 the remaining M2 work is the rows after it in the table; their scope is the user's decision. A milestone or stage listed here is **not** authorization to start it:
 work begins only on an explicit user assignment (`AGENTS.md`). M2 stays in progress and is complete only when the user accepts it against the objective above.
 
 ## Later phases (outline only; not planned in detail)
