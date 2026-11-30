@@ -13,7 +13,7 @@ suspension, tire model and drivetrain. M1 (generic joints, contacts, split-impul
 **Current milestone: M2.5.4 — Runtime performance optimization (physics-preserving). Stage A (profiling-only baseline) is accepted; Stage B (tire contact-patch performance) is implemented with two retained optimizations (E1, E2) and delivered for review; no further stage is authorized.**
 - **Completed:** M2.5.3 (distributed finite-width tire contact patch) is complete and accepted by the user (stated in the M2.5.4 assignments); its Stages A–D and Stage E are merged (Stage E as PR #27). M2.5.4 Stage A produced a profiling baseline and no code change.
 - **Stage B (delivered, awaiting review):** two independent optimizations of the tyre sampling path, each retained only after its own benchmark gate — E1, loop invariants hoisted out of `TirePatchSampler.sample()`; E2, `TirePatchSampler.sample_compressed()` used by `TirePatchNormalSupport._update_rows()` so that no per-sample record is built for samples that cannot become rows. Both are bit-identical to the M2.5.3 implementation; results and method: `PROJECT_STATE.md` and `TESTING.md`. E3 (row-building loop) was investigated and closed without implementation; E4 (sampler traversal) is only proposed.
-- **Remaining:** the user's review of Stage B. Stage C (substep solver: `ConstraintRow`, solver loops, dispatch), E4 and any other stage need a separate explicit assignment; none is authorized.
+- **Remaining:** the user's review of Stage B. Stage C (solver iteration optimization: existing `ConstraintRow` processing, solver iteration loops and dispatch; no physics substeps, fixed timestep unchanged), E4 and any other stage need a separate explicit assignment; none is authorized.
 - **Next authorized work boundary:** none. Nothing further starts without an explicit user assignment.
 
 What exists and how it was verified: `PROJECT_STATE.md`.
@@ -39,7 +39,7 @@ What exists and how it was verified: `PROJECT_STATE.md`.
 M2.5.4 stages, in the order the user assigned them:
 - Stage A — profiling-only baseline: accepted (no code change).
 - Stage B — tire contact-patch performance: E1 and E2 retained and delivered for review; E3 closed without implementation (expected gain within benchmark noise); E4 proposed, not authorized.
-- Stage C — substep solver optimization (`ConstraintRow`, solver iteration loops, dispatch): not authorized. Further stages: scope defined by the user.
+- Stage C — Solver iteration optimization (existing `ConstraintRow` processing, solver iteration loops and dispatch; it adds no physics substeps and does not change the fixed simulation timestep): not authorized. Further stages: scope defined by the user.
 
 After M2.5.4 the remaining M2 work is the rows after it in the table; their scope is the user's decision. A milestone or stage listed here is **not** authorization to start it:
 work begins only on an explicit user assignment (`AGENTS.md`). M2 stays in progress and is complete only when the user accepts it against the objective above.
