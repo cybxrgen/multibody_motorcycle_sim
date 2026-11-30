@@ -84,6 +84,20 @@ static func surface_normal(wheel_orientation: Quaternion, geometry, s: float, th
 ## radius (r(s), m), weight (m^2), gap (signed distance from the plane, m).
 static func sample(wheel_position: Vector3, wheel_orientation: Quaternion, geometry, wheel_radius: float,
 		plane_point: Vector3, plane_unit_normal: Vector3, lateral_count: int, circumferential_count: int) -> Dictionary:
+	return _sample_grid(wheel_position, wheel_orientation, geometry, wheel_radius, plane_point, plane_unit_normal, lateral_count, circumferential_count, false)
+
+
+## M2.5.4 Stage B (E2): identical to sample() (same validation, same checks of EVERY grid sample, same failure results, same total_area) except
+## that `samples` holds only the samples with gap < 0 (the physically compressed ones), in the same order and with exactly the same
+## Dictionaries sample() would give them. It exists so that the per-step contact update does not build a Dictionary for the many samples that
+## it would immediately discard.
+static func sample_compressed(wheel_position: Vector3, wheel_orientation: Quaternion, geometry, wheel_radius: float,
+		plane_point: Vector3, plane_unit_normal: Vector3, lateral_count: int, circumferential_count: int) -> Dictionary:
+	return _sample_grid(wheel_position, wheel_orientation, geometry, wheel_radius, plane_point, plane_unit_normal, lateral_count, circumferential_count, true)
+
+
+static func _sample_grid(wheel_position: Vector3, wheel_orientation: Quaternion, geometry, wheel_radius: float,
+		plane_point: Vector3, plane_unit_normal: Vector3, lateral_count: int, circumferential_count: int, only_compressed: bool) -> Dictionary:
 	var counts_errors: PackedStringArray = validate_counts(lateral_count, circumferential_count)
 	if not counts_errors.is_empty():
 		return _fail("; ".join(counts_errors))
@@ -111,6 +125,15 @@ static func sample(wheel_position: Vector3, wheel_orientation: Quaternion, geome
 	var total_area: float = 0.0
 	var dtheta: float = TAU / float(circumferential_count)
 	var last: int = lateral_count - 1
+	# M2.5.4 Stage B (E1): e(theta) depends only on the angular index, so it is evaluated once per angle (the same expression as
+	# radial_direction(), hence bit-identical) instead of twice per sample.
+	var radial_y: Vector3 = wheel_orientation * RADIAL_Y_LOCAL
+	var radial_z: Vector3 = wheel_orientation * RADIAL_Z_LOCAL
+	var radial: PackedVector3Array = PackedVector3Array()
+	radial.resize(circumferential_count)
+	for j in circumferential_count:
+		var angle: float = dtheta * float(j)
+		radial[j] = radial_y * cos(angle) + radial_z * sin(angle)
 	for i in lateral_count:
 		var is_end: bool = i == 0 or i == last
 		var phi: float = -phi_max + 2.0 * phi_max * float(i) / float(last)
@@ -125,18 +148,23 @@ static func sample(wheel_position: Vector3, wheel_orientation: Quaternion, geome
 		# Trapezoid weight over phi (half at the shoulders, so the shoulder nodes are included exactly once).
 		var dphi: float = 2.0 * phi_max / float(last) * (0.5 if is_end else 1.0)
 		var weight_lateral: float = rho * r * dphi
+		# Per-meridian invariants (same expressions as in surface_normal() and the point formula).
+		var u_s: Vector3 = u * s
+		var base: Vector3 = wheel_position + u_s
+		var normal_scale: float = sqrt(maxf(rho * rho - s * s, 0.0))
+		var weight: float = weight_lateral * dtheta
 		for j in circumferential_count:
 			var theta: float = dtheta * float(j)
-			var e: Vector3 = radial_direction(wheel_orientation, theta)
-			var point: Vector3 = wheel_position + u * s + e * r
-			var normal: Vector3 = surface_normal(wheel_orientation, geometry, s, theta)
-			var weight: float = weight_lateral * dtheta
+			var e: Vector3 = radial[j]
+			var point: Vector3 = base + e * r
+			var normal: Vector3 = (e * normal_scale + u_s) / rho
 			# The gap is a subtraction of two finite points and can overflow even when both are finite: check it before append.
 			var gap: float = plane_unit_normal.dot(point - plane_point)
 			if not (point.is_finite() and normal.is_finite() and is_finite(weight) and is_finite(gap)):
 				return _fail("non-finite sample geometry or signed gap (the pose, plane or tyre data is too large for a finite result)")
-			samples.append({"lateral_index": i, "angular_index": j, "lateral_offset": s, "angle": theta, "position": point,
-				"normal": normal, "radius": r, "weight": weight, "gap": gap})
+			if not only_compressed or gap < 0.0:
+				samples.append({"lateral_index": i, "angular_index": j, "lateral_offset": s, "angle": theta, "position": point,
+					"normal": normal, "radius": r, "weight": weight, "gap": gap})
 			total_area += weight
 	return {"valid": true, "reason": "", "samples": samples, "lateral_count": lateral_count,
 		"circumferential_count": circumferential_count, "total_area": total_area}

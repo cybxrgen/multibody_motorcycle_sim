@@ -638,7 +638,7 @@ func tangential_response_count() -> int:
 ## Re-derives the samples and rebuilds the ACTIVE rows (Jacobian, softness, bias, bounds, split correction) from the start-of-step state.
 func _update_rows(dt: float, config) -> void:
 	_dt = dt
-	var result: Dictionary = TirePatchSampler.sample(body_b.position, body_b.orientation, geometry, wheel_radius, plane_point, plane_normal,
+	var result: Dictionary = TirePatchSampler.sample_compressed(body_b.position, body_b.orientation, geometry, wheel_radius, plane_point, plane_normal,
 			lateral_count, circumferential_count)
 	if not (result["valid"] and is_finite(dt) and dt > 0.0):
 		last_reason = String(result["reason"]) if not result["valid"] else "invalid time step"
