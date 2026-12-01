@@ -145,12 +145,15 @@ func test_step_inputs_are_the_values_consumed_by_that_step() -> void:
 	cleanup()
 
 
-## Test-only wrapper: changes the control inputs BETWEEN steps of one advance() (the production scene never does) and forwards to the probe,
-## to prove that a step record holds what that step consumed and not a per-frame copy.
+## Test-only wrapper around the step observer. At the START of step k it sets the inputs that apply_forces() will consume (schedule[k]); at the END
+## of the step, after apply_forces() has consumed them and BEFORE the probe records the step, it overwrites the live control values with a
+## deliberately different set (after_schedule[k]). The production scene never does either; it exists to separate "consumed by the step" from
+## "live value when the record is written".
 class InputSchedule extends RefCounted:
 	var probe
 	var controls
 	var schedule: Array = []
+	var after_schedule: Array = []
 
 	func on_step_begin(w) -> void:
 		var k: int = w.step_count
@@ -158,30 +161,89 @@ class InputSchedule extends RefCounted:
 		probe.on_step_begin(w)
 
 	func on_step_end(w, completed: bool) -> void:
+		var k: int = w.step_count - 1 if completed else w.step_count
+		if k >= 0 and k < after_schedule.size():
+			controls.set_inputs(after_schedule[k][0], after_schedule[k][1], after_schedule[k][2])
 		probe.on_step_end(w, completed)
 
 
-func test_inputs_changing_between_steps_of_one_frame_are_recorded_per_step() -> void:
+## A deliberately faulty probe: reads the LIVE control fields instead of last_applied_*. The test below must tell it apart from the real one.
+class LiveReadingProbe extends "res://Simulation/Debug/motorcycle_telemetry_probe.gd":
+	func _add_controls(record: Dictionary) -> void:
+		var controls = assembly.controls
+		record["inputs_applied"] = true
+		record["inputs"] = {"throttle": controls.throttle, "brake": controls.brake, "steering": controls.steering}
+
+
+func consumed_schedule(count: int) -> Array:
+	var schedule: Array = []
+	for i in count:
+		schedule.append([0.1 * i, 0.05 * i, (-0.2 * i + 0.5) if i < 5 else 0.0])
+	return schedule
+
+
+func different_schedule(count: int) -> Array:
+	var after: Array = []
+	for i in count:
+		after.append([0.95 - 0.1 * i, 0.9 - 0.05 * i, 1.0 if i % 2 == 0 else -1.0])  # never equal to the consumed values of the same step
+	return after
+
+
+func run_scheduled_frame(probe_class) -> Dictionary:
 	var rig: Dictionary = make_rig()
+	rig["probe"] = probe_class.new()
 	var controls = rig.assembly.controls
 	start(rig)
 	var wrapper: InputSchedule = InputSchedule.new()
 	wrapper.probe = rig.probe
 	wrapper.controls = controls
-	for i in 6:
-		wrapper.schedule.append([0.1 * i, 0.05 * i, -0.2 * i + 0.5 if i < 5 else 0.0])
+	wrapper.schedule = consumed_schedule(6)
+	wrapper.after_schedule = different_schedule(6)
 	rig.world.step_observer = wrapper
-	run_frame(rig, 0.05)
-	var live_after: float = controls.throttle
-	var recs: Array = finish(rig)
+	run_frame(rig, 0.05)  # 6 fixed steps in ONE rendered frame
+	var live_after: Array = [controls.throttle, controls.brake, controls.steering]
+	return {"records": finish(rig), "wrapper": wrapper, "live_after": live_after}
+
+
+func test_inputs_changing_between_steps_of_one_frame_are_recorded_per_step() -> void:
+	var run: Dictionary = run_scheduled_frame(Probe)
+	var recs: Array = run.records
+	var wrapper: InputSchedule = run.wrapper
 	var steps: Array = of_type(recs, "step")
-	check(steps.size() == 6, "6 steps")
+	var frames: Array = of_type(recs, "frame")
+	check(steps.size() == 6 and frames.size() == 1 and int(frames[0].steps) == 6 and int(frames[0].advance_steps) == 6, "one frame record reporting the 6 actual fixed steps, and 6 step records")
 	if steps.size() == 6:
 		for i in 6:
-			var s: Array = wrapper.schedule[i]
+			var consumed: Array = wrapper.schedule[i]
+			var overwritten: Array = wrapper.after_schedule[i]
+			# precondition of the scenario: the value live when the record is written differs from the consumed one in every field
+			check(consumed[0] != overwritten[0] and consumed[1] != overwritten[1] and consumed[2] != overwritten[2], "step %d: the live values at record time differ from the consumed ones (fixture)" % i)
 			# JSON text round trip of Godot's float formatting can differ by one ULP (measured: -0.10000000000000009 parses to a neighbour), hence 1e-12
-			check(absf(steps[i].inputs.throttle - s[0]) < 1e-12 and absf(steps[i].inputs.brake - s[1]) < 1e-12 and absf(steps[i].inputs.steering - s[2]) < 1e-12, "step %d records its own inputs" % i)
-		check(steps[0].inputs.throttle != live_after, "the live value after the frame differs from the early steps: not a frame-level copy")
+			check(absf(steps[i].inputs.throttle - consumed[0]) < 1e-12 and absf(steps[i].inputs.brake - consumed[1]) < 1e-12 and absf(steps[i].inputs.steering - consumed[2]) < 1e-12, "step %d records the CONSUMED values, not the live ones" % i)
+			check(steps[i].inputs_applied == true, "step %d: apply_forces ran exactly once" % i)
+		check(run.live_after == wrapper.after_schedule[5], "after the frame the live controls hold the last overwritten set (the record is not a copy of it)")
+
+
+func test_the_consumed_input_test_fails_for_a_probe_that_reads_live_controls() -> void:
+	# negative control: the same scenario with a probe that reads throttle / brake / steering instead of last_applied_*
+	var run: Dictionary = run_scheduled_frame(LiveReadingProbe)
+	var wrapper: InputSchedule = run.wrapper
+	var steps: Array = of_type(run.records, "step")
+	check(steps.size() == 6, "6 steps")
+	var mismatching: int = 0
+	for i in steps.size():
+		var consumed: Array = wrapper.schedule[i]
+		if absf(steps[i].inputs.throttle - consumed[0]) > 1e-12 or absf(steps[i].inputs.brake - consumed[1]) > 1e-12 or absf(steps[i].inputs.steering - consumed[2]) > 1e-12:
+			mismatching += 1
+	check(mismatching == 6, "the live-reading probe records the overwritten values in all 6 steps, so the consumed-value assertions above would fail for it (%d of 6 differ)" % mismatching)
+	# and the documented scene behaviour: inputs sampled once per frame and reused by every step of that frame
+	var rig: Dictionary = make_rig()
+	start(rig)
+	rig.assembly.controls.set_inputs(0.6, 0.25, -0.4)
+	run_frame(rig, 0.05)
+	var recs: Array = finish(rig)
+	var same: Array = of_type(recs, "step").filter(func(r): return absf(r.inputs.throttle - 0.6) < 1e-12 and absf(r.inputs.brake - 0.25) < 1e-12 and absf(r.inputs.steering + 0.4) < 1e-12)
+	check(same.size() == 6, "scene behaviour retained: one sampling per frame, all 6 steps of the frame consumed it")
 	cleanup()
 
 

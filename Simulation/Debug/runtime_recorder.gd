@@ -8,8 +8,11 @@ extends RefCounted
 ## is reported by start() itself (it returns false and last_error says why; nothing is ever reported as recording when the file is not open).
 ## Records are serialized to one JSON line each and buffered in memory; the buffer is written with ONE store_string call and flushed when it
 ## holds `flush_record_threshold` records or `flush_interval_s` seconds have passed since the last flush, and at stop(). The file is opened once
-## and closed once per session. If writing fails, the buffer is kept for a retry until `max_buffer_records` is reached; beyond that the recorder
-## enters the FAILED state, discards the buffer and counts every later record as dropped, so memory stays bounded and the simulation is never
+## and closed once per session. If a write fails, the buffer is kept and the next write attempt is deferred until `retry_interval_s` has passed
+## since the failure (the record-count threshold does NOT bypass this: no synchronous write happens per record after a failure); a successful
+## retry restores the normal threshold / interval flushing. If the buffer reaches `max_buffer_records` while writes keep failing, the recorder
+## enters the FAILED state: it discards the buffer (counted as dropped) and from then on every record_frame / record_step / record_event call is
+## counted as dropped without serializing, buffering or writing anything, until a new start(). Memory stays bounded and the simulation is never
 ## affected (no method here raises or stops anything).
 ##
 ## Time: every elapsed value is MONOTONIC (Time.get_ticks_usec()) in seconds since start(); wall-clock time appears only in the metadata
@@ -33,6 +36,8 @@ var flush_record_threshold: int = 256
 var flush_interval_s: float = 1.0
 ## Hard bound of the in-memory buffer (records). Reaching it while the file cannot be written ends the recording (FAILED state).
 var max_buffer_records: int = 4096
+## Minimum time between a failed write and the next write attempt (seconds).
+var retry_interval_s: float = 1.0
 
 var state: int = STATE_IDLE
 var output_path: String = ""
@@ -56,6 +61,8 @@ var _file: FileAccess = null
 var _lines: PackedStringArray = PackedStringArray()
 var _start_usec: int = 0
 var _last_flush_usec: int = 0
+var _retry_pending: bool = false  # the last write failed: attempts are rate-limited by retry_interval_s
+var _last_failure_usec: int = 0
 
 
 func is_recording() -> bool:
@@ -68,7 +75,7 @@ func is_failed() -> bool:
 
 ## Seconds since start() (monotonic). 0 when never started.
 func elapsed() -> float:
-	return float(Time.get_ticks_usec() - _start_usec) * 1.0e-6 if _start_usec != 0 else 0.0
+	return float(_now_usec() - _start_usec) * 1.0e-6 if _start_usec != 0 else 0.0
 
 
 ## Starts a new session. `metadata` (the caller's simulation / scene / build values) is merged into the session record after the
@@ -97,7 +104,7 @@ func start(metadata: Dictionary = {}) -> bool:
 	if _file == null:
 		return _fail_start("cannot open %s for writing (error %d)" % [path, FileAccess.get_open_error()])
 	output_path = path
-	_start_usec = Time.get_ticks_usec()
+	_start_usec = _now_usec()
 	_last_flush_usec = _start_usec
 	var session: Dictionary = {"type": "session", "schema_version": SCHEMA_VERSION, "session_id": session_id, "t": 0.0,
 		"file": path.get_file(), "started_utc": Time.get_datetime_string_from_system(true) + "Z", "started_unix": Time.get_unix_time_from_system()}
@@ -147,8 +154,9 @@ func stop() -> bool:
 ## One rendered frame. `data` carries the caller's fields; the recorder adds "type", "t" (monotonic seconds) and "frame" (index).
 func record_frame(data: Dictionary) -> void:
 	if state != STATE_RECORDING:
+		_count_dropped_if_failed()
 		return
-	var t0: int = Time.get_ticks_usec()
+	var t0: int = _now_usec()
 	var record: Dictionary = {"type": "frame", "t": float(t0 - _start_usec) * 1.0e-6, "frame": frame_count}
 	record.merge(data)
 	frame_count += 1
@@ -159,8 +167,9 @@ func record_frame(data: Dictionary) -> void:
 ## of the simulated world).
 func record_step(data: Dictionary) -> void:
 	if state != STATE_RECORDING:
+		_count_dropped_if_failed()
 		return
-	var t0: int = Time.get_ticks_usec()
+	var t0: int = _now_usec()
 	var record: Dictionary = {"type": "step", "t": float(t0 - _start_usec) * 1.0e-6, "step": step_count}
 	record.merge(data)
 	step_count += 1
@@ -170,8 +179,9 @@ func record_step(data: Dictionary) -> void:
 ## A named occurrence (reset, pause, resume ...). Adds "type", "t" and "event".
 func record_event(event_name: String, data: Dictionary = {}) -> void:
 	if state != STATE_RECORDING:
+		_count_dropped_if_failed()
 		return
-	var t0: int = Time.get_ticks_usec()
+	var t0: int = _now_usec()
 	var record: Dictionary = {"type": "event", "t": float(t0 - _start_usec) * 1.0e-6, "event": event_name}
 	record.merge(data)
 	event_count += 1
@@ -248,6 +258,17 @@ static func collect_system_metadata(unavailable: Dictionary) -> Dictionary:
 
 # --- internals (overridable seams for the failure tests) ---
 
+## Monotonic clock in microseconds (seam: tests inject a controlled clock).
+func _now_usec() -> int:
+	return Time.get_ticks_usec()
+
+
+## A record arrived in the FAILED state: it is dropped, and counted exactly once. Nothing is serialized, buffered or written.
+func _count_dropped_if_failed() -> void:
+	if state == STATE_FAILED:
+		records_dropped += 1
+
+
 ## Opens `path` for writing (null on failure).
 func _open_file(path: String) -> FileAccess:
 	return FileAccess.open(path, FileAccess.WRITE)
@@ -268,13 +289,19 @@ func _flush_file() -> bool:
 
 func _add(record: Dictionary, t0: int) -> void:
 	_lines.append(_serialize(record))
-	var now: int = Time.get_ticks_usec()
-	if _lines.size() >= flush_record_threshold or float(now - _last_flush_usec) * 1.0e-6 >= flush_interval_s:
-		record_usec += now - t0
+	var now: int = _now_usec()
+	record_usec += now - t0
+	if _retry_pending:
+		# A write failed earlier: the buffer may sit above the record threshold, but writing is only retried once the retry interval passed.
+		if _lines.size() >= max_buffer_records:
+			_enter_failed("the output could not be written and the buffer reached its bound of %d records" % max_buffer_records)
+		elif float(now - _last_failure_usec) * 1.0e-6 >= retry_interval_s:
+			if not _flush() and _lines.size() >= max_buffer_records:
+				_enter_failed("the output could not be written and the buffer reached its bound of %d records" % max_buffer_records)
+		return
+	if _lines.size() >= flush_record_threshold or _lines.size() >= max_buffer_records or float(now - _last_flush_usec) * 1.0e-6 >= flush_interval_s:
 		if not _flush() and _lines.size() >= max_buffer_records:
 			_enter_failed("the output could not be written and the buffer reached its bound of %d records" % max_buffer_records)
-		return
-	record_usec += now - t0
 
 
 func _serialize(record: Dictionary) -> String:
@@ -305,20 +332,23 @@ static func _sanitize(value: Variant) -> Variant:
 func _flush() -> bool:
 	if _lines.is_empty():
 		return true
-	var t0: int = Time.get_ticks_usec()
+	var t0: int = _now_usec()
 	var text: String = "\n".join(_lines) + "\n"
 	var ok: bool = _write_text(text) and _flush_file()
-	flush_usec += Time.get_ticks_usec() - t0
+	flush_usec += _now_usec() - t0
 	if ok:
 		records_written += _lines.size()
 		bytes_written += text.length()
 		flush_count += 1
 		_lines.clear()
-		_last_flush_usec = Time.get_ticks_usec()
+		_retry_pending = false
+		_last_flush_usec = _now_usec()
 		return true
 	write_failures += 1
 	last_error = "writing to %s failed" % output_path
-	_last_flush_usec = Time.get_ticks_usec()  # retry after the interval, not at every record
+	_retry_pending = true
+	_last_failure_usec = _now_usec()
+	_last_flush_usec = _last_failure_usec
 	return false
 
 
@@ -357,6 +387,8 @@ func _reset_counters() -> void:
 	flush_usec = 0
 	output_path = ""
 	last_error = ""
+	_retry_pending = false
+	_last_failure_usec = 0
 	_lines.clear()
 
 

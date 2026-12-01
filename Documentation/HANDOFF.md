@@ -6,23 +6,24 @@
 Labels: **VERIFIED** (confirmed by inspection/execution), **REPORTED** (stated by an earlier agent or the user, not re-confirmed), **UNVERIFIED** (not checked).
 
 ## 1. Assignment
-M2.5.4.2 — Interactive runtime performance recorder and JSONL logging: a reusable recorder, started and stopped from `motorcycle_test`, writing session metadata, per-frame and per-fixed-step records (consumed inputs, step timing, motorcycle state) to a uniquely named file under `user://logs/`. Observability only: no optimization, no M2.5.4.3 overlay, no PID, no input redesign.
+PR #31 follow-up (M2.5.4.2 recorder review findings): (A) rate-limit write retries after a failed write, (B) count every record attempted after the recorder entered FAILED, (C) make the consumed-input integration test distinguish consumed values from later-changed live controls. Narrow corrective work: no schema, simulation, input or scope change; no interactive validation.
 
 ## 2. Git observation at delivery
-- VERIFIED: base = `main` `29f8db0` (merge of PR #30), clean working tree at start. Work on local branch `m2/runtime-performance-recorder`; one local commit (hash in the delivery report, not in this file). Nothing pushed, no PR, no merge.
+- VERIFIED: base = local branch `m2/runtime-performance-recorder` head `917f40f` (the M2.5.4.2 commit, on `main` `29f8db0`), clean working tree at start. Work on local branch `m2/runtime-recorder-review-fixes`; one local commit (hash in the delivery report, not in this file). Nothing pushed, no PR, no merge.
 
 ## 3. What was done
-- VERIFIED: `Simulation/Debug/runtime_recorder.gd` (generic recorder), `Simulation/Debug/motorcycle_telemetry_probe.gd` (reads the assembly), `SimWorld.step_observer` (null = inert; `_step_unchecked` now wraps the unchanged body, renamed `_step_core`), `MotorcycleControls.apply_count` / `last_applied_*` (consumed-input diagnostics), scene keys F9 / F10 with a label status line, reset/pause events, flush on exit. Schema and usage: `TESTING.md`; design: `ARCHITECTURE.md`.
-- VERIFIED tracing: the scene samples the keyboard once per frame; `MotorcycleControls.apply_forces()` consumes the stored values at each fixed step. Step records therefore hold the values `apply_forces()` consumed in that step; no input queue was added.
-- VERIFIED: 26 new tests (12 recorder unit, 14 integration through real `advance()` steps and the scene script).
+- VERIFIED A: `RuntimeRecorder` keeps a retry-pending state after a failed write; while pending, `_add()` makes no write attempt until `retry_interval_s` (new property, 1 s) has passed since the failure, even when the buffer is above `flush_record_threshold`; a successful flush clears it. While pending, reaching `max_buffer_records` enters FAILED without another write. The buffer bound is also enforced when no write has failed yet (a flush is attempted when the bound is reached). A `_now_usec()` clock seam serves the tests.
+- VERIFIED B: in FAILED, `record_frame` / `record_step` / `record_event` add one to `records_dropped` and return (no serialization, buffering or I/O); the records buffered at the moment of failure are counted once by `_enter_failed()`.
+- VERIFIED C: the consumed-input test overwrites the live controls after `apply_forces()` and before the record is written, in all 6 steps of one frame, and asserts the frame record reports the 6 steps; a negative-control probe that reads the live fields is shown to record the wrong values.
+- Docs: `TESTING.md`, `PROJECT_STATE.md` (failure semantics, results), this file.
 
 ## 4. Verification (Godot 4.7.stable.official.5b4e0cb0f, Linux x86_64, headless, 1 vCPU)
-- VERIFIED: baseline on unchanged `main`: 683 passed. With the change: fresh `--import` exit 0; full suite 709 passed, 0 failed, 0 skipped (20738 checks), exit 0; scene smoke runs (`simulation_test`, `main`, `motorcycle_test`, `--quit-after 240`) exit 0 with no error/warning lines.
-- VERIFIED (headless only): overhead about +0.25 ms per 2-step frame (+2.7 % median, +1.6 % mean), 5 alternating runs each (`PROJECT_STATE.md`).
-- NOT performed: any interactive run or rendered-frame measurement (no display); visual inspection of the status line.
+- VERIFIED: fresh `--import` exit 0, 0 error/warning lines; full suite 714 passed, 0 failed, 0 skipped (20812 checks), exit 0 (709 before the follow-up); smoke runs of `simulation_test`, `main`, `motorcycle_test` (`--quit-after 240`) exit 0, 0 error/warning lines; `git diff --check` clean.
+- VERIFIED mutation checks: probe reading live controls fails the consumed-input test; no retry suppression fails 2 tests; no post-failure drop count fails 3 tests.
+- NOT performed: interactive or visual validation. It remains with the project owner.
 
 ## 5. Known limitations
-See `PROJECT_STATE.md`, "Runtime performance recorder". Not accepted; M2.5.4 Stages D and E remain pending.
+See `PROJECT_STATE.md`. A FAILED recording is not resumed; a new start() is required.
 
 ## 6. Next action
-Await the user's review. The agent does not push, merge or mark M2.5.4.2 accepted. M2.5.4.3 and anything else need a separate explicit assignment.
+Await the owner's review and graphical run. The agent does not push, merge or mark M2.5.4.2 accepted; Stages D and E remain pending.
