@@ -46,6 +46,13 @@ var numerical_fault: String = ""
 ## Tolerance of | |q| - 1 | for a stored orientation (float32 unit quaternion rounding is ~6e-8; the setter normalizes every update).
 const ORIENTATION_NORM_TOLERANCE: float = 1.0e-5
 
+## Optional step observer (M2.5.4.2, diagnostics only). null = inert: the only cost is one null check per fixed step. When set, it is called
+## around EVERY fixed step attempt made by step() / advance(): `on_step_begin(world)` before the step starts and `on_step_end(world, completed)`
+## after it (completed = false for a step aborted by a numerical fault; state is then already rolled back). The observer is an Object with
+## those two methods; it must only READ the world and must not change bodies, constraints, providers or inputs. Nothing in the simulation
+## depends on it. Steps refused by preflight() are not attempts and are not reported.
+var step_observer = null
+
 var _reported_error: String = ""
 var _next_body_id: int = 0
 var _solver: ConstraintSolver = ConstraintSolver.new()
@@ -262,6 +269,17 @@ func step() -> bool:
 ## Runs one fixed step without preflight. Returns true if it completed and was published, false if it was aborted by
 ## _abort_step() (every body restored, nothing published, step_count and simulation_time unchanged).
 func _step_unchecked() -> bool:
+	var observer = step_observer
+	if observer == null:
+		return _step_core()
+	observer.on_step_begin(self)
+	var completed: bool = _step_core()
+	observer.on_step_end(self, completed)
+	return completed
+
+
+## The fixed step itself (formerly the body of _step_unchecked, unchanged).
+func _step_core() -> bool:
 	var dt: float = config.fixed_timestep
 	for body in bodies:
 		body.previous_state.capture_from(body)

@@ -62,6 +62,13 @@ var last_drive_torque: float = 0.0
 var last_front_brake_torque: float = 0.0
 var last_rear_brake_torque: float = 0.0
 
+## Diagnostics for observers (M2.5.4.2): the input values apply_forces() consumed in its last evaluation and how many evaluations have
+## happened. Written only by apply_forces(); nothing reads them back into the physics.
+var apply_count: int = 0
+var last_applied_throttle: float = 0.0
+var last_applied_brake: float = 0.0
+var last_applied_steering: float = 0.0
+
 
 ## Builds the controls for an assembly (a MotorcycleAssembly) and a control spec. Returns null (with an error) for invalid input.
 static func create(assembly, p_spec):
@@ -134,6 +141,10 @@ func release_motor() -> void:
 
 
 func apply_forces(dt: float, _config) -> void:
+	apply_count += 1
+	last_applied_throttle = throttle
+	last_applied_brake = brake
+	last_applied_steering = steering
 	last_drive_torque = 0.0
 	last_front_brake_torque = 0.0
 	last_rear_brake_torque = 0.0
