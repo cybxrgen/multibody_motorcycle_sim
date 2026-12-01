@@ -36,7 +36,8 @@ extends Node3D
 ## the normal load (last step's normal impulse / dt, read-only), the tyre slips (patched wheel: at the patch's centre of pressure, only while the aggregate contact is valid; otherwise "slip n/a"), the longitudinal and lateral tyre force, the
 ## friction-ellipse utilisation and the rolling-resistance moment, and the number of active box-ground corner contacts per body.
 ## Keys: W/Up throttle, S/Down brake, A/Left steer left, D/Right steer right, Space pause/resume, N single step (paused), R reset,
-## L local axes, C COM markers, J anchors, G wireframe (off by default): the PHYSICAL collision boxes (the same MotorcycleCollisionBox objects that generate the
+## L local axes, C COM markers, J anchors, F9 start / F10 stop the runtime performance recording (M2.5.4.2, JSON Lines under user://logs/; a
+## status line is added to the label; observability only, no physics effect), G wireframe (off by default): the PHYSICAL collision boxes (the same MotorcycleCollisionBox objects that generate the
 ## box-ground contacts) in white, plus the finite-width tyre surfaces (front green, rear violet; geometry only, no wheel box), P contact-patch samples (candidates dim, active bright; read-only), mouse drag orbit, wheel zoom.
 
 const TireGeometry = preload("res://Simulation/Motorcycle/tire_geometry.gd")
@@ -50,6 +51,8 @@ const SimulationDebug = preload("res://Simulation/Debug/simulation_debug.gd")
 const TireModel = preload("res://Simulation/Motorcycle/tire_model.gd")
 const GeometryWireframe = preload("res://Simulation/Debug/geometry_wireframe.gd")
 const TirePatchDebug = preload("res://Simulation/Debug/tire_patch_debug.gd")
+const RuntimeRecorder = preload("res://Simulation/Debug/runtime_recorder.gd")
+const TelemetryProbe = preload("res://Simulation/Debug/motorcycle_telemetry_probe.gd")
 
 ## Keyboard state -> normalized control inputs (throttle, brake, steering). Pure function of the pressed keys so it can be tested; physics code
 ## never polls the keyboard. `is_down` is a Callable(int keycode) -> bool. Steering: +1 = steer LEFT (the positive steering-hinge angle).
@@ -71,6 +74,9 @@ var debug_overlay: SimulationDebug = SimulationDebug.new()
 var wireframe: GeometryWireframe = GeometryWireframe.new()
 var patch_view: TirePatchDebug = TirePatchDebug.new()
 var paused: bool = false
+## M2.5.4.2 runtime performance recorder (F9 start, F10 stop). The probe is attached to the world only while a recording is active.
+var recorder: RuntimeRecorder = RuntimeRecorder.new()
+var telemetry: TelemetryProbe = TelemetryProbe.new()
 
 var _camera: Camera3D = Camera3D.new()
 var _yaw: float = 0.9
@@ -106,6 +112,7 @@ func _ready() -> void:
 
 
 func _build_scenario() -> void:
+	telemetry.detach()  # the previous world (if any) stops reporting; a running recording continues on the new one below
 	renderer.clear()
 	for marker in _markers:
 		marker.queue_free()
@@ -122,6 +129,10 @@ func _build_scenario() -> void:
 	debug_overlay.world = world
 	wireframe.setup(assembly)
 	patch_view.setup(assembly)
+	if recorder.is_recording():
+		telemetry.epoch += 1
+		telemetry.attach(world, assembly, recorder)
+		recorder.record_event("reset", {"epoch": telemetry.epoch})
 
 	renderer.add_box(assembly.chassis, config.chassis.visual_size, Color(0.45, 0.55, 0.75))
 	renderer.add_box(assembly.steering, config.steering.visual_size, Color(0.95, 0.55, 0.15))
@@ -163,9 +174,17 @@ func _add_wheel(body, radius: float, width: float, color: Color) -> void:
 func _process(delta: float) -> void:
 	if world == null or assembly == null:
 		return
+	if recorder.is_failed() and telemetry.world != null:
+		telemetry.detach()  # a failed recording no longer observes anything
+	var recording: bool = recorder.is_recording()
+	var advanced: Variant = null
+	if recording:
+		telemetry.frame_begin()
 	if not paused:
 		_apply_keyboard()
-		world.advance(delta)
+		advanced = world.advance(delta)
+	if recording:
+		telemetry.frame_end(delta, paused, advanced)
 	var alpha: float = world.interpolation_alpha() if not paused else 1.0
 	renderer.render(alpha)
 	debug_overlay.update_overlay(alpha)
@@ -177,6 +196,7 @@ func _process(delta: float) -> void:
 		"ON" if wireframe.enabled else "off", "ON" if patch_view.enabled else "off", assembly.controls.throttle, assembly.controls.spec.max_drive_torque, assembly.controls.brake,
 		assembly.controls.spec.max_front_brake_torque, assembly.controls.spec.max_rear_brake_torque, assembly.controls.steering,
 		assembly.controls.spec.max_steering_rate, assembly.controls.spec.max_steering_torque, assembly.controls.spec.steering_limit]
+	_label.text += "\n[F9] start recording  [F10] stop recording  -  " + recorder.status_text()
 
 
 ## Translates the keyboard into the control inputs (zero when nothing is pressed). Called once per frame; the control component reads the
@@ -311,11 +331,44 @@ func _fork_report() -> String:
 	return "fork: displacement %+.4f m  axial velocity %+.3f m/s  (%s)" % [displacement, (v_b - v_a).dot(axis), travel]
 
 
+## Starts a runtime performance recording of the current world (no effect when one is already active or the world is missing). Returns true
+## when a recording is active afterwards because of THIS call; a failure is in recorder.last_error and shown in the label.
+func start_recording() -> bool:
+	if world == null or assembly == null or recorder.is_recording():
+		return false
+	telemetry.attach(world, assembly, recorder)  # the metadata reads the world's configuration
+	var meta: Dictionary = telemetry.session_metadata("res://Scenes/motorcycle_test.tscn", "MotorcyclePrototype.config_with_patches()")
+	if not recorder.start(meta):
+		telemetry.detach()
+		return false
+	return true
+
+
+## Stops the active recording (harmless when none is active): the observer is detached first, then the file is flushed and closed.
+func stop_recording() -> bool:
+	telemetry.detach()
+	return recorder.stop()
+
+
+func _exit_tree() -> void:
+	stop_recording()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		stop_recording()
+
+
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		match event.keycode:
 			KEY_SPACE:
 				paused = not paused
+				recorder.record_event("pause" if paused else "resume")
+			KEY_F9:
+				start_recording()
+			KEY_F10:
+				stop_recording()
 			KEY_N:
 				if paused and world != null:
 					world.step()
