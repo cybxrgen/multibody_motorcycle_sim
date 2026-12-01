@@ -141,6 +141,8 @@ func stop() -> bool:
 			"recorder_overhead_ms": {"serialize_buffer": float(record_usec) * 1.0e-3, "flush": float(flush_usec) * 1.0e-3}}
 		_lines.append(_serialize(end))
 		ok = _flush()
+		if not ok:
+			records_dropped += _lines.size()  # the final flush failed: these buffered records (the end record included) are discarded below, counted once
 		if _file != null:
 			if _file.get_error() != OK:
 				ok = false

@@ -463,3 +463,54 @@ func test_records_after_failure_are_counted_once_without_any_io() -> void:
 	r.record_step({})
 	check(r.stop() and r.records_dropped == 0, "and the new session records normally")
 	cleanup()
+
+
+func test_stop_counts_every_record_discarded_by_a_failed_final_flush() -> void:
+	var r: ControlledRecorder = make_controlled()
+	r.flush_record_threshold = 3
+	r.flush_interval_s = 3600.0
+	r.retry_interval_s = 100.0
+	check(r.start(), "1. start")
+	r.fail_writes = true
+	for i in 3:
+		r.record_step({"i": i})  # the 3rd reaches the threshold: the write is attempted and fails
+	check(r.write_attempts == 2 and r.write_failures == 1 and r._retry_pending, "3. the write failed and the recorder is retry-pending")
+	r.record_step({"i": 3})  # buffered while the retry is suppressed
+	check(r._lines.size() == 4 and r.write_attempts == 2 and r.records_dropped == 0, "2. 4 ordinary records are buffered, nothing dropped yet")
+	var attempts: int = r.write_attempts
+	var failures: int = r.write_failures
+	var written: int = r.records_written
+	var flushes: int = r.flush_count
+	var result: bool = r.stop()  # 4. before the retry interval (no clock advance); 5. the final flush fails as well
+	check(r.write_attempts == attempts + 1, "the final flush is attempted despite the retry suppression")
+	check(result == false, "6. stop() returns false")
+	check(not r.is_recording() and not r.is_failed(), "the recorder ends idle")
+	check(r._file == null and r._lines.is_empty(), "the file is abandoned and the buffer is empty")
+	check(r.records_dropped == 5, "exactly the 4 buffered records plus the end record are counted as dropped (%d)" % r.records_dropped)
+	check(r.write_failures == failures + 1 and r.records_written == written and r.flush_count == flushes, "write_failures counts the failed attempt; records_written and flush_count are unchanged")
+	check(r.stop() and r.records_dropped == 5, "a second stop is harmless and counts nothing again")
+	cleanup()
+
+
+func test_stop_after_a_recovered_write_path_keeps_its_accounting() -> void:
+	# successful final flush while a retry was pending: the final flush ignores the suppression, nothing is dropped
+	var r: ControlledRecorder = make_controlled()
+	r.flush_record_threshold = 3
+	r.retry_interval_s = 100.0
+	r.start()
+	r.fail_writes = true
+	for i in 4:
+		r.record_step({"i": i})
+	check(r._retry_pending and r._lines.size() == 4, "retry-pending with 4 buffered records")
+	r.fail_writes = false
+	var path: String = r.output_path
+	check(r.stop() == true and r.records_dropped == 0, "a successful final flush returns true and drops nothing")
+	var recs = read_records(path)
+	check(recs != null and recs.size() == 1 + 4 + 1 and recs[recs.size() - 1].type == "end", "all records reached the file, the end record last")
+	check(recs[recs.size() - 1].records_dropped == 0 and not r.is_recording(), "idle afterwards")
+	# plain successful session
+	var q: ControlledRecorder = make_controlled()
+	q.start()
+	q.record_step({})
+	check(q.stop() and q.records_dropped == 0 and q.write_failures == 0, "an ordinary successful stop is unchanged")
+	cleanup()
