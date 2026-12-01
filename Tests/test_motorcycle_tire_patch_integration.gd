@@ -295,7 +295,10 @@ func test_d10_the_patches_follow_the_orientation_of_the_motorcycle() -> void:
 
 func test_d11_camber_moves_the_contact_laterally_in_the_assembled_motorcycle() -> void:
 	var upright = Rig.assemble()
-	Rig.step(upright, 240)
+	# 60 steps (0.5 s), not 240: since M2.5.4.1 the steering hinge is free at neutral input, and the riderless machine is roll-unstable, so by
+	# 240 steps it has started to fall and steer into the fall (measured: steering -0.06 rad, front contact 4.8 mm off the centre plane, rear
+	# 1.2 mm). At 60 steps the machine is still upright (measured front 7e-6 m, rear 4e-7 m); the 2 mm tolerance is unchanged.
+	Rig.step(upright, 60)
 	for side in ["front", "rear"]:
 		var patch = Rig.patch_of(upright, side)
 		check(absf(patch.centre_of_pressure().x - Rig.wheel_of(upright, side).position.x) < 2.0e-3, "%s upright: the contact lies in the wheel's centre plane" % side)

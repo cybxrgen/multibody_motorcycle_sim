@@ -18,7 +18,7 @@ extends Node3D
 ## ground contact). The only input is the basic direct control component (MotorcycleControls, a force provider evaluated at every fixed
 ## step) that this scene feeds with normalized inputs read from the keyboard: W / Up throttle (axle torque on the rear wheel), S / Down
 ## brake (opposing torque on both wheels), A / Left and D / Right steering (steering-hinge motor, limited torque and angle). Releasing a
-## key returns that input to zero (no torque; the steering motor then holds the steering rate at zero). It is NOT an engine, clutch,
+## key returns that input to zero (no torque; at zero steering the steering motor is released and the hinge is free). It is NOT an engine, clutch,
 ## gearbox, drivetrain, brake system, rider or controller: no PID, no balancing, no countersteering.
 ##
 ## NOT a ride, NOT self-balancing, NOT a complete tyre model: the patch is a compliant rigid-wheel contact model, not a deformable or empirical tyre,

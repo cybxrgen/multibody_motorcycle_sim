@@ -29,11 +29,14 @@ extends "res://Simulation/Core/sim_force_provider.gd"
 ## exists at the start of the step, the drive adds its own torque.
 ##
 ## ---- Steering: the steering hinge motor ----
-## target rate = steering * max_steering_rate (rad/s) with torque cap max_steering_torque (N m), set on the existing steering HingeJoint's
-## motor at every fixed step. Releasing the input (steering = 0) keeps the motor enabled with target rate 0: the steering rotation is
-## actively held at rest (a rate lock limited by the torque cap; it is not an angle controller and not a self-centering). The hinge's
-## own angle limits still apply (the motor target is clamped into the rate the limit rows admit, the motor never pushes through a stop)
-## and the motor is part of the hinge constraint, so the hinge itself is never bypassed.
+## Active command (steering != 0): the existing steering HingeJoint's motor is enabled every fixed step with target rate
+## steering * max_steering_rate (rad/s) and torque cap max_steering_torque (N m). Neutral input (steering == 0.0, exactly: the inputs are
+## validated, never dead-zoned or filtered, and the keyboard mapping yields exactly 0.0 for no key or two opposing keys, so there is no
+## threshold to chatter around) releases the motor with release_motor(): disabled, target 0, cap 0. A velocity servo with target 0 would
+## actively hold the steering rotation at rest (a rate lock up to the torque cap) and suppress the response to caster / trail and
+## gyroscopic torques; the released hinge is a free hinge again. There is no holding torque, no return spring and no angle controller.
+## The hinge's own angle limits always apply (an active motor target is clamped into the rate the limit rows admit, the motor never
+## pushes through a stop) and the motor is part of the hinge constraint, so the hinge itself is never bypassed.
 ## Disabling the provider (enabled = false) or removing it leaves the last motor command in the hinge: use release_motor().
 
 ## Fraction of the one-step stopping torque the brake may use. The two-body reduced inertia is only a prediction (the hinge and suspension
@@ -143,10 +146,13 @@ func apply_forces(dt: float, _config) -> void:
 	# Brakes (both wheels).
 	last_front_brake_torque = _apply_brake(front_wheel, fork_slider, brake * spec.max_front_brake_torque, dt)
 	last_rear_brake_torque = _apply_brake(rear_wheel, swingarm, brake * spec.max_rear_brake_torque, dt)
-	# Steering: hinge motor command (fixed-step cadence: set here once per step).
-	steering_joint.motor_enabled = true
-	steering_joint.motor_target_speed = steering * spec.max_steering_rate
-	steering_joint.motor_max_torque = spec.max_steering_torque
+	# Steering: hinge motor command (fixed-step cadence: set here once per step). Neutral input releases the motor (free hinge).
+	if steering != 0.0:
+		steering_joint.motor_enabled = true
+		steering_joint.motor_target_speed = steering * spec.max_steering_rate
+		steering_joint.motor_max_torque = spec.max_steering_torque
+	else:
+		release_motor()
 
 
 ## Applies the opposing brake torque (see header); returns its magnitude.
