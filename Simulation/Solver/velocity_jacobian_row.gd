@@ -54,3 +54,39 @@ func apply_split_impulse(magnitude: float) -> void:
 	body_a.split_angular_velocity += body_a.inverse_inertia_world * (velocity_angular_a * magnitude)
 	body_b.split_linear_velocity += linear_b * (body_b.inverse_mass * magnitude)
 	body_b.split_angular_velocity += body_b.inverse_inertia_world * (velocity_angular_b * magnitude)
+
+
+## solve() of ConstraintRow with this class's compute_velocity() written out (same operands, same order; apply_impulse() is the
+## inherited wrench-side one). Required because ConstraintRow.solve() inlines the base compute_velocity().
+func solve() -> void:
+	var ba: SimRigidBody = body_a
+	var bb: SimRigidBody = body_b
+	var cdot: float = linear_a.dot(ba.linear_velocity) + velocity_angular_a.dot(ba.angular_velocity) \
+		+ linear_b.dot(bb.linear_velocity) + velocity_angular_b.dot(bb.angular_velocity)
+	var delta: float = -effective_mass * (cdot + bias + softness * accumulated_impulse)
+	var new_total: float = clampf(accumulated_impulse + delta, min_impulse, max_impulse)
+	delta = new_total - accumulated_impulse
+	accumulated_impulse = new_total
+	ba.linear_velocity += linear_a * (ba.inverse_mass * delta)
+	ba.angular_velocity += ba.inverse_inertia_world * (angular_a * delta)
+	bb.linear_velocity += linear_b * (bb.inverse_mass * delta)
+	bb.angular_velocity += bb.inverse_inertia_world * (angular_b * delta)
+
+
+## solve_split() of ConstraintRow with this class's compute_split_velocity() and apply_split_impulse() written out (same operands,
+## same order): the velocity-side angular Jacobian is used for both measuring and applying the split correction.
+func solve_split() -> void:
+	if not split_enabled:
+		return
+	var ba: SimRigidBody = body_a
+	var bb: SimRigidBody = body_b
+	var cdot: float = linear_a.dot(ba.split_linear_velocity) + velocity_angular_a.dot(ba.split_angular_velocity) \
+		+ linear_b.dot(bb.split_linear_velocity) + velocity_angular_b.dot(bb.split_angular_velocity)
+	var delta: float = -effective_mass * (cdot + split_bias + softness * split_accumulated_impulse)
+	var new_total: float = clampf(split_accumulated_impulse + delta, split_min_impulse, split_max_impulse)
+	delta = new_total - split_accumulated_impulse
+	split_accumulated_impulse = new_total
+	ba.split_linear_velocity += linear_a * (ba.inverse_mass * delta)
+	ba.split_angular_velocity += ba.inverse_inertia_world * (velocity_angular_a * delta)
+	bb.split_linear_velocity += linear_b * (bb.inverse_mass * delta)
+	bb.split_angular_velocity += bb.inverse_inertia_world * (velocity_angular_b * delta)

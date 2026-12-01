@@ -91,12 +91,20 @@ func apply_impulse(magnitude: float) -> void:
 
 ## One projected Gauss-Seidel update. The accumulated impulse is clamped, only the clamped delta is applied.
 func solve() -> void:
-	var cdot: float = compute_velocity()
+	var ba: SimRigidBody = body_a
+	var bb: SimRigidBody = body_b
+	# compute_velocity() and apply_impulse() written out in the same operand order (no call overhead per row visit); ConstraintRow's
+	# own versions are the ones inlined, so rows that override them (VelocityJacobianRow) override solve() as well.
+	var cdot: float = linear_a.dot(ba.linear_velocity) + angular_a.dot(ba.angular_velocity) \
+		+ linear_b.dot(bb.linear_velocity) + angular_b.dot(bb.angular_velocity)
 	var delta: float = -effective_mass * (cdot + bias + softness * accumulated_impulse)
 	var new_total: float = clampf(accumulated_impulse + delta, min_impulse, max_impulse)
 	delta = new_total - accumulated_impulse
 	accumulated_impulse = new_total
-	apply_impulse(delta)
+	ba.linear_velocity += linear_a * (ba.inverse_mass * delta)
+	ba.angular_velocity += ba.inverse_inertia_world * (angular_a * delta)
+	bb.linear_velocity += linear_b * (bb.inverse_mass * delta)
+	bb.angular_velocity += bb.inverse_inertia_world * (angular_b * delta)
 
 
 ## Changes the split velocities only: the physical velocities and the physical accumulated impulse are untouched.
@@ -111,9 +119,17 @@ func apply_split_impulse(magnitude: float) -> void:
 func solve_split() -> void:
 	if not split_enabled:
 		return
-	var cdot: float = compute_split_velocity()
+	var ba: SimRigidBody = body_a
+	var bb: SimRigidBody = body_b
+	# compute_split_velocity() and apply_split_impulse() of ConstraintRow written out in the same operand order (see solve()); rows that
+	# override them (VelocityJacobianRow) override solve_split() as well.
+	var cdot: float = linear_a.dot(ba.split_linear_velocity) + angular_a.dot(ba.split_angular_velocity) \
+		+ linear_b.dot(bb.split_linear_velocity) + angular_b.dot(bb.split_angular_velocity)
 	var delta: float = -effective_mass * (cdot + split_bias + softness * split_accumulated_impulse)
 	var new_total: float = clampf(split_accumulated_impulse + delta, split_min_impulse, split_max_impulse)
 	delta = new_total - split_accumulated_impulse
 	split_accumulated_impulse = new_total
-	apply_split_impulse(delta)
+	ba.split_linear_velocity += linear_a * (ba.inverse_mass * delta)
+	ba.split_angular_velocity += ba.inverse_inertia_world * (angular_a * delta)
+	bb.split_linear_velocity += linear_b * (bb.inverse_mass * delta)
+	bb.split_angular_velocity += bb.inverse_inertia_world * (angular_b * delta)
