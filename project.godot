@@ -12,8 +12,14 @@ config_version=5
 
 config/name="Motorcycle Multibody Simulator"
 config/description="Custom rigid-body / constraint physics foundation for a motorcycle-rider multibody simulator."
-run/main_scene="res://Scenes/main.tscn"
+run/main_scene="res://Scenes/motorcycle_test.tscn"
 config/features=PackedStringArray("4.7")
+
+[display]
+
+window/size/viewport_width=1920
+window/size/viewport_height=1080
+window/size/mode=3
 
 [rendering]
 
