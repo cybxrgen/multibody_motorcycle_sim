@@ -73,11 +73,13 @@ func set_hud_visible(value: bool) -> void:
 		_refresh_text()
 
 
-## Compact (FPS and frame time) / expanded (adds the rolling statistics and the physics information). Only meaningful while visible.
+## Compact (FPS and frame time) / expanded (adds the rolling statistics and the physics information). Ignored while the HUD is hidden (F2 can
+## never change what a hidden display shows); the preference is kept across hide / show.
 func toggle_expanded() -> void:
+	if not hud_visible:
+		return
 	expanded = not expanded
-	if hud_visible:
-		_refresh_text()
+	_refresh_text()
 
 
 func _process(delta: float) -> void:
