@@ -38,8 +38,8 @@ What exists and how it was verified: `PROJECT_STATE.md`.
 
 M2.5.4 stages, in the order the user assigned them:
 - Stage A — profiling-only baseline: accepted (no code change).
-- Stage B — tire contact-patch performance: E1 and E2 retained and delivered for review; E3 closed without implementation (expected gain within benchmark noise); E4 proposed, not authorized.
-- Stage C — Solver iteration optimization (existing `ConstraintRow` processing, solver iteration loops and dispatch; it adds no physics substeps and does not change the fixed simulation timestep): not authorized. Further stages: scope defined by the user.
+- Stage B — tire contact-patch performance: E1 and E2 retained; merged as PR #28 (acceptance as stated by the user in the Stage C assignment); E3 closed without implementation (expected gain within benchmark noise); E4 proposed, not authorized.
+- Stage C — Solver iteration optimization (existing `ConstraintRow` processing, solver iteration loops and dispatch; it adds no physics substeps and does not change the fixed simulation timestep): implemented locally and delivered for user review on branch `m2/solver-iteration-optimization` (retained: C2 inlined `solve()`, C3 inlined `solve_split()`; rejected: S1); **not accepted** — acceptance is the user's decision. Stage D and further stages: not authorized, scope defined by the user.
 
 After M2.5.4 the remaining M2 work is the rows after it in the table; their scope is the user's decision. A milestone or stage listed here is **not** authorization to start it:
 work begins only on an explicit user assignment (`AGENTS.md`). M2 stays in progress and is complete only when the user accepts it against the objective above.
