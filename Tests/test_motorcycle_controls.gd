@@ -168,7 +168,7 @@ func test_steering_commands_the_hinge_motor_with_the_right_sign_and_cap() -> voi
 	check(a.world.numerical_fault == "" and b.world.numerical_fault == "", "no fault")
 
 
-func test_steering_respects_the_hinge_limits_and_release_holds_it_still() -> void:
+func test_steering_respects_the_hinge_limits_and_release_disables_the_motor() -> void:
 	var a = MotorcycleBuilder.build(MotorcyclePrototype.config_with_collision())
 	var j = a.steering_joint
 	check(j.limit_enabled and absf(j.upper_limit - MotorcyclePrototype.STEERING_LIMIT) < 1.0e-9 and absf(j.lower_limit + MotorcyclePrototype.STEERING_LIMIT) < 1.0e-9, "the configured limits are on the steering hinge")
@@ -179,19 +179,130 @@ func test_steering_respects_the_hinge_limits_and_release_holds_it_still() -> voi
 		peak = maxf(peak, j.angle())
 	check(peak <= MotorcyclePrototype.STEERING_LIMIT + 5.0e-3, "the motor never drives through the limit (peak %s rad)" % peak)
 	check(peak > MotorcyclePrototype.STEERING_LIMIT - 0.02, "it does reach the stop (peak %s)" % peak)
-	# Release in a mid-range angle: the rate goes to zero and the angle stays.
+	# Release in a mid-range angle: the motor is disabled (M2.5.4.1); the hinge is then free (physical response: see the free-hinge tests).
 	var b = MotorcycleBuilder.build(MotorcyclePrototype.config_with_collision())
 	b.controls.set_inputs(0.0, 0.0, 1.0)
 	for k in 30:
 		b.world.step()
+	check(b.steering_joint.motor_enabled, "active input: motor on")
 	b.controls.set_inputs(0.0, 0.0, 0.0)
-	for k in 30:
+	b.world.step()
+	check(not b.steering_joint.motor_enabled and b.steering_joint.motor_target_speed == 0.0 and b.steering_joint.motor_max_torque == 0.0, "neutral input: motor released (disabled, target 0, cap 0)")
+	check(b.steering_joint.motor_impulse() == 0.0, "no motor impulse on a released hinge")
+
+
+func steer_axis_torque(a, torque: float) -> void:
+	a.steering.apply_torque(a.steering_joint.world_axis_a() * torque)
+
+
+## M2.5.4.1 (3.1): an active command enables the motor with the existing mapping, for both signs and a fractional input.
+func test_active_steering_enables_the_motor_with_the_mapped_rate_and_cap() -> void:
+	for command in [1.0, -1.0, 0.25, -0.6]:
+		var a = free_space()
+		var j = a.steering_joint
+		check(a.controls.set_inputs(0.0, 0.0, command), "valid command %s" % command)
+		apply_once(a)
+		check(j.motor_enabled, "command %s: motor enabled" % command)
+		check_near(j.motor_target_speed, command * MotorcyclePrototype.MAX_STEERING_RATE, 1.0e-9, "command %s: target = command * max rate (sign kept)" % command)
+		check_near(j.motor_max_torque, MotorcyclePrototype.MAX_STEERING_TORQUE, 1.0e-9, "command %s: the configured torque cap is kept" % command)
+
+
+## M2.5.4.1 (3.2): neutral input releases the motor, repeatedly, and an active-to-neutral transition releases it at the next fixed step.
+func test_neutral_steering_releases_the_motor_and_never_reenables_it() -> void:
+	var a = free_space()
+	var j = a.steering_joint
+	check(not j.motor_enabled, "initially off")
+	for k in 5:
+		apply_once(a)
+		check(not j.motor_enabled and j.motor_target_speed == 0.0 and j.motor_max_torque == 0.0, "neutral update %s: motor stays released (not enabled with target 0)" % k)
+	for command in [1.0, -1.0, 0.1]:
+		a.controls.set_inputs(0.0, 0.0, command)
+		apply_once(a)
+		check(j.motor_enabled, "active %s" % command)
+		a.controls.set_inputs(0.0, 0.0, 0.0)
+		apply_once(a)
+		check(not j.motor_enabled and j.motor_max_torque == 0.0, "active %s -> neutral: released at the very next update" % command)
+		apply_once(a)
+		check(not j.motor_enabled, "and not re-enabled by a repeated neutral update")
+	a.controls.set_inputs(0.0, 0.0, 1.0)
+	a.world.step()
+	a.controls.release_inputs()
+	for k in 3:
+		a.world.step()
+		check(not j.motor_enabled and j.motor_impulse() == 0.0, "stepped world, step %s after release_inputs(): motor off, zero motor impulse" % k)
+	# Throttle and brake do not influence the steering motor.
+	a.controls.set_inputs(1.0, 1.0, 0.0)
+	apply_once(a)
+	check(not j.motor_enabled, "throttle / brake with neutral steering leave the motor released")
+
+
+## M2.5.4.1 (3.3): physical free response. Three identical free-space machines get the same steering-axis torque on the steering assembly:
+## (A) controls with neutral steering (motor released), (B) hinge whose motor was never enabled (controls removed), (C) negative control: motor ON
+## with target rate 0 and the torque cap (the former neutral behaviour). A must equal B (released == never enabled) and must move freely; C must be
+## held by the velocity servo (the disturbance 2 N m is far below the 40 N m cap). Zero gravity, no ground: no balancing scenario involved.
+func test_released_steering_hinge_responds_freely_to_a_disturbance_torque() -> void:
+	var torque: float = 2.0
+	var steps: int = 30
+	var a = free_space()
+	var b = free_space()
+	b.remove_controls()
+	var c = free_space()
+	c.controls.release_inputs()
+	c.remove_controls()
+	c.steering_joint.motor_enabled = true
+	c.steering_joint.motor_target_speed = 0.0
+	c.steering_joint.motor_max_torque = MotorcyclePrototype.MAX_STEERING_TORQUE
+	a.controls.set_inputs(0.0, 0.0, 0.0)
+	for k in steps:
+		for m in [a, b, c]:
+			steer_axis_torque(m, torque)
+			m.world.step()
+	var angle_a: float = a.steering_joint.angle()
+	var angle_b: float = b.steering_joint.angle()
+	var angle_c: float = c.steering_joint.angle()
+	check(angle_b > 0.02 and angle_b < MotorcyclePrototype.STEERING_LIMIT, "never-enabled hinge: the torque moves it, inside the limit (%s rad)" % angle_b)
+	check_near(angle_a, angle_b, 1.0e-6, "released motor == never-enabled motor (%s vs %s rad)" % [angle_a, angle_b])
+	check_near(a.steering_joint.angle_rate(), b.steering_joint.angle_rate(), 1.0e-5, "same hinge rate")
+	check(a.steering_joint.motor_impulse() == 0.0, "the released motor applies no impulse")
+	check(absf(angle_c) < 0.1 * angle_b, "negative control: the motor-on-target-0 servo suppresses the motion (%s rad vs %s)" % [angle_c, angle_b])
+	check(c.steering_joint.motor_impulse() != 0.0, "negative control: the servo does push back")
+	# The hinge stays a hinge: anchor and axis errors stay small while it moves.
+	check(a.steering_joint.linear_error().length() < 1.0e-3 and a.steering_joint.axis_error_angle() < 1.0e-3, "the released hinge keeps its constraint (anchor %s m, axis %s rad)" % [a.steering_joint.linear_error().length(), a.steering_joint.axis_error_angle()])
+	check(a.world.numerical_fault == "" and b.world.numerical_fault == "" and c.world.numerical_fault == "", "no fault")
+
+
+## M2.5.4.1 (3.3): after an active command the released hinge coasts under the physics instead of being brought to rest by a servo, and a
+## disturbance torque still moves it; the limits stay effective on a released hinge.
+func test_released_steering_hinge_coasts_and_keeps_its_limits() -> void:
+	var a = free_space()
+	var j = a.steering_joint
+	a.controls.set_inputs(0.0, 0.0, 1.0)
+	for k in 20:
+		a.world.step()
+	check(j.motor_enabled and j.angle_rate() > 0.5 * MotorcyclePrototype.MAX_STEERING_RATE, "driven: the hinge rotates at about the commanded rate (%s rad/s)" % j.angle_rate())
+	a.controls.set_inputs(0.0, 0.0, 0.0)
+	a.world.step()
+	var rate_after_release: float = j.angle_rate()
+	for k in 10:
+		a.world.step()
+	check(not j.motor_enabled and j.motor_impulse() == 0.0, "released: no motor")
+	check(j.angle_rate() > 0.7 * rate_after_release, "released hinge coasts: its rate is not driven to zero (%s -> %s rad/s)" % [rate_after_release, j.angle_rate()])
+	# Opposite disturbance torque reverses it freely (a servo at 0 would also do that only up to the cap; the point is the zero motor impulse).
+	var rate_before: float = j.angle_rate()
+	for k in 10:
+		steer_axis_torque(a, -2.0)
+		a.world.step()
+		check(j.motor_impulse() == 0.0, "no motor impulse under the disturbance")
+	check(j.angle_rate() < rate_before - 0.05, "the disturbance torque changes the hinge rate (%s -> %s)" % [rate_before, j.angle_rate()])
+	# Limits on a released hinge: a large torque cannot drive the steering through the stop.
+	var b = free_space()
+	var peak: float = 0.0
+	for k in 240:
+		steer_axis_torque(b, 30.0)
 		b.world.step()
-	var held: float = b.steering_joint.angle()
-	for k in 120:
-		b.world.step()
-	check(absf(b.steering_joint.angle_rate()) < 1.0e-2 and absf(b.steering_joint.angle() - held) < 2.0e-3, "released: the steering rate is held at zero and the angle stays (%s -> %s, rate %s)" % [held, b.steering_joint.angle(), b.steering_joint.angle_rate()])
-	check(b.steering_joint.motor_enabled and b.steering_joint.motor_target_speed == 0.0, "documented neutral behaviour: motor on with target rate 0")
+		peak = maxf(peak, b.steering_joint.angle())
+	check(not b.steering_joint.motor_enabled, "released while pushed")
+	check(peak <= MotorcyclePrototype.STEERING_LIMIT + 5.0e-3 and peak > MotorcyclePrototype.STEERING_LIMIT - 0.02, "the angular limit stops the released hinge (peak %s rad, limit %s)" % [peak, MotorcyclePrototype.STEERING_LIMIT])
 
 
 func test_controls_are_evaluated_once_per_fixed_step() -> void:
