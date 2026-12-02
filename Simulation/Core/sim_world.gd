@@ -368,6 +368,8 @@ func _abort_step(message: String) -> void:
 		body.clear_accumulators()
 	for c in constraints:
 		c.reset_warm_start()
+	for provider in force_providers:
+		provider.step_aborted()
 	numerical_fault = "%s (step %d, t = %s s). The step was aborted and the world restored to the state before it; steps are refused until clear_numerical_fault()." % [message, step_count + 1, simulation_time]
 	last_error = "numerical fault: " + numerical_fault
 	_reported_error = last_error

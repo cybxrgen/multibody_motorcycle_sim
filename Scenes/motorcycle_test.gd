@@ -19,7 +19,8 @@ extends Node3D
 ## step) that this scene feeds with normalized inputs read from the keyboard: W / Up throttle (axle torque on the rear wheel), S / Down
 ## brake (opposing torque on both wheels), A / Left and D / Right steering (steering-hinge motor, limited torque and angle). Releasing a
 ## key returns that input to zero (no torque; at zero steering the steering motor is released and the hinge is free). It is NOT an engine, clutch,
-## gearbox, drivetrain, brake system, rider or controller: no PID, no balancing, no countersteering.
+## gearbox, drivetrain, brake system or rider: no balancing, no countersteering. The manual path has no controller; the only closed-loop facility is the
+## optional TEMPORARY steering-angle PID test mode of M2.5.4.4 (off by default, F3/F4 below), which is not a rider model and does not balance.
 ##
 ## NOT a ride, NOT self-balancing, NOT a complete tyre model: the patch is a compliant rigid-wheel contact model, not a deformable or empirical tyre,
 ## and it is not a roll-stability model (it only gives the contact its finite-width lateral lever arm); a riderless motorcycle has no rider, controller
@@ -39,6 +40,8 @@ extends Node3D
 ## L local axes, C COM markers, J anchors, F9 start / F10 stop the runtime performance recording (M2.5.4.2, JSON Lines under user://logs/; a
 ## status line is added to the label; observability only, no physics effect), G wireframe (off by default): the PHYSICAL collision boxes (the same MotorcycleCollisionBox objects that generate the
 ## box-ground contacts) in white, plus the finite-width tyre surfaces (front green, rear violet; geometry only, no wheel box), P contact-patch samples (candidates dim, active bright; read-only), F1 show/hide ALL diagnostics (the HUD panel with rendered FPS and frame time AND the detailed telemetry text; hidden by default, only the compact help line stays), F2 HUD compact/expanded (only while the diagnostics are shown),
+## F3 PID enable/disable, F4 PID mode (MANUAL / STEERING_ANGLE), F5 select the parameter (setpoint, Kp, Ki, Kd), = / - increase / decrease it, F6 reset the PID state
+## (M2.5.4.4: a TEMPORARY interactive test controller on the existing steering hinge motor; not a rider, not balancing; see MotorcycleControls),
 ## mouse drag orbit, wheel zoom, Home reset the orbit-follow camera (M2.5.4.3; the camera follows the interpolated published chassis pose, presentation only).
 
 const TireGeometry = preload("res://Simulation/Motorcycle/tire_geometry.gd")
@@ -93,6 +96,15 @@ var _diag_label: Label = Label.new()  # detailed telemetry text, shown with the 
 var _manual_steps: int = 0
 var _markers: Array = []
 
+## M2.5.4.4 interactive PID test controller (steering angle). Pure UI state: the controller itself lives in assembly.controls (a force provider that
+## updates it once per fixed step); the scene only selects the mode, edits the configuration and reads telemetry. The configuration survives a
+## reset (R); the controller STATE does not.
+const PID_PARAMETERS: Array = ["setpoint", "Kp", "Ki", "Kd"]
+const PID_STEPS: Array = [0.01, 1.0, 0.5, 0.05]  # rad, 1/s, 1/s^2, -
+var pid_parameter: int = 0
+var _pid_last_mode: int = 2  # MotorcycleControls.Mode.STEERING_ANGLE: what F3 re-enables
+var _pid_saved: Dictionary = {}
+
 
 func _ready() -> void:
 	add_child(renderer)
@@ -136,10 +148,16 @@ func _build_scenario() -> void:
 	# M2.5.3 Stage D: the wheels carry one distributed contact patch each (illustrative tread sections and patch parameters of the prototype);
 	# the tyre surfaces are drawn by the G wireframe, the patches' candidate / active samples by the P view.
 	var config = MotorcyclePrototype.config_with_patches()
+	if assembly != null and assembly.controls != null:
+		_pid_saved = {"mode": assembly.controls.mode, "kp": assembly.controls.pid.kp, "ki": assembly.controls.pid.ki, "kd": assembly.controls.pid.kd, "setpoint": assembly.controls.pid.setpoint}
 	assembly = MotorcycleBuilder.build(config, world)
 	if assembly == null:
 		push_error("motorcycle_test: the assembly could not be built.")
 		return
+	if not _pid_saved.is_empty() and assembly.controls != null:  # the configuration survives a reset, the controller state does not
+		assembly.controls.pid.set_gains(_pid_saved.kp, _pid_saved.ki, _pid_saved.kd)
+		assembly.controls.set_pid_setpoint(_pid_saved.setpoint)
+		assembly.controls.set_mode(_pid_saved.mode)
 	renderer.world = world
 	debug_overlay.world = world
 	wireframe.setup(assembly)
@@ -211,13 +229,14 @@ func _process(delta: float) -> void:
 	patch_view.update_patch_view(alpha)
 	_update_contact_markers(alpha)
 	# Compact help / status label: always visible (essential controls and the recorder status only).
-	_label.text = "%s  [W/Up] throttle  [S/Down] brake  [A/Left] steer left  [D/Right] steer right  [Space] pause/resume  [N] step (paused)  [R] reset\n[L] local axes  [C] COM  [J] anchors  [G] collision-box + tyre wireframe: %s  [P] contact-patch samples: %s\n[F9] start recording  [F10] stop recording  -  %s\n[F1] diagnostics (HUD panel and telemetry text): %s  [F2] HUD compact/expanded  [Home] reset camera  mouse drag orbit, wheel zoom (camera follows the chassis)" % [
-		"PAUSED" if paused else "running", "ON" if wireframe.enabled else "off", "ON" if patch_view.enabled else "off", recorder.status_text(),
+	_label.text = "%s  [W/Up] throttle  [S/Down] brake  [A/Left] steer left  [D/Right] steer right  [Space] pause/resume  [N] step (paused)  [R] reset\n[L] local axes  [C] COM  [J] anchors  [G] collision-box + tyre wireframe: %s  [P] contact-patch samples: %s\n[F9] start recording  [F10] stop recording  -  %s  |  %s\n[F1] diagnostics (HUD panel and telemetry text): %s  [F2] HUD compact/expanded  [Home] reset camera  mouse drag orbit, wheel zoom (camera follows the chassis)" % [
+		"PAUSED" if paused else "running", "ON" if wireframe.enabled else "off", "ON" if patch_view.enabled else "off", recorder.status_text(), pid_status_line(),
 		"ON" if hud.hud_visible else "off"]
 	# Telemetry text: shown and built only while the diagnostics are enabled (F1), compact or expanded (F2) exactly like the HUD panel.
 	_diag_label.visible = hud.hud_visible
 	if hud.hud_visible:
 		_diag_label.text = debug_overlay.build_report()  # compact: the simulation summary
+		_diag_label.text += "\n" + pid_report(hud.expanded)
 		if hud.expanded:  # expanded (F2): everything else, the same state as the HUD panel
 			_diag_label.text += "\n%s\n%s\n%s\n%s\n[P] samples: candidates dim, active bright, tick length = relative normal support; front cyan, rear orange.\nCONTROLS (direct inputs, not an engine or rider): throttle %.2f (rear axle torque up to %.0f N m), brake %.2f (up to %.0f / %.0f N m front / rear, opposing the wheel spin), steering %+.2f (motor, up to %.1f rad/s, %.0f N m, limit +-%.2f rad).\nPhysical model: gravity, free hinges, suspension, tyre contacts on the wheels, box-ground contacts on the four structural bodies. Not a ride, not self-balancing: without a rider it falls over.\nGreen marker = touching (patched wheel: aggregate physical patch contact), orange = separated (patched wheel: no physical contact; the marker is then the finite-width geometric lowest point)." % [
 				_joint_report(), _fork_report(), _contact_report(), _box_contact_report(),
@@ -377,6 +396,99 @@ func stop_recording() -> bool:
 	return recorder.stop()
 
 
+## ---- M2.5.4.4 PID test controller: interactive controls and telemetry (UI only; the controller is updated by the world, once per fixed step) ----
+
+func _controls():
+	return assembly.controls if assembly != null else null
+
+
+## F3: switches the PID facility off (DISABLED, motor released) or back on to the last selected mode.
+func pid_toggle() -> void:
+	var c = _controls()
+	if c == null:
+		return
+	if c.mode == c.Mode.DISABLED:
+		c.set_mode(_pid_last_mode)
+	else:
+		_pid_last_mode = c.mode
+		c.set_mode(c.Mode.DISABLED)
+
+
+## F4: MANUAL <-> STEERING_ANGLE (from DISABLED: MANUAL). Every change clears the PID state; leaving the PID mode releases the steering motor.
+func pid_cycle_mode() -> void:
+	var c = _controls()
+	if c == null:
+		return
+	var next: int = c.Mode.STEERING_ANGLE if c.mode == c.Mode.MANUAL else c.Mode.MANUAL
+	c.set_mode(next)
+	_pid_last_mode = next
+
+
+func pid_select_next_parameter() -> void:
+	pid_parameter = (pid_parameter + 1) % PID_PARAMETERS.size()
+
+
+## = / -: changes the selected parameter by its step. Gains never go below 0; the setpoint stays inside the steering limit (a request outside is refused by the controls).
+func pid_adjust(direction: float) -> void:
+	var c = _controls()
+	if c == null:
+		return
+	var step: float = PID_STEPS[pid_parameter] * direction
+	match pid_parameter:
+		0:
+			var limit: float = c.spec.steering_limit
+			var value: float = c.pid.setpoint + step
+			if limit > 0.0:
+				value = clampf(value, -limit, limit)
+			c.set_pid_setpoint(value)
+		1:
+			c.set_pid_gains(maxf(c.pid.kp + step, 0.0), c.pid.ki, c.pid.kd)
+		2:
+			c.set_pid_gains(c.pid.kp, maxf(c.pid.ki + step, 0.0), c.pid.kd)
+		3:
+			c.set_pid_gains(c.pid.kp, c.pid.ki, maxf(c.pid.kd + step, 0.0))
+
+
+func pid_reset() -> void:
+	var c = _controls()
+	if c != null:
+		c.reset_pid()
+
+
+## One short segment of the always-visible help line (kept inside its 4 lines): who has steering authority and the PID keys.
+func pid_status_line() -> String:
+	var c = _controls()
+	if c == null:
+		return ""
+	match c.mode:
+		c.Mode.DISABLED:
+			return "PID: DISABLED, steering MANUAL [F3 on, F4 mode]"
+		c.Mode.MANUAL:
+			return "PID mode: MANUAL (idle), steering MANUAL [F3 off, F4 mode]"
+		_:
+			return "PID mode: STEERING ANGLE, steering PID-CONTROLLED (A/D ignored) [F3 off, F4 mode, F5 param: %s, =/- edit, F6 reset]" % PID_PARAMETERS[pid_parameter]
+
+
+## PID block of the diagnostics text (read-only). Compact: mode, setpoint, measurement, output. Expanded: gains, error, integral, terms, limits.
+func pid_report(expanded: bool) -> String:
+	var c = _controls()
+	if c == null:
+		return ""
+	var p = c.pid
+	if not c.is_pid_active():
+		return "PID test controller (temporary, not a rider model): %s, steering authority = MANUAL. Setpoint %+.3f rad, Kp %.2f 1/s, Ki %.2f 1/s^2, Kd %.2f (edited with [F5] and [=/-]; takes effect in STEERING ANGLE mode)." % [
+			"DISABLED" if c.mode == c.Mode.DISABLED else "MANUAL", p.setpoint, p.kp, p.ki, p.kd]
+	var sat: String = "SATURATED at the +rate limit" if p.saturation > 0 else ("SATURATED at the -rate limit" if p.saturation < 0 else "not limited")
+	var text: String = "PID test controller (temporary, not a rider model): STEERING ANGLE  setpoint %+.3f rad (%+.1f deg)  measured %+.3f rad  output (motor rate) %+.3f rad/s  [%s]" % [
+		p.setpoint, rad_to_deg(p.setpoint), p.measurement, p.output, sat]
+	if not p.valid_last:
+		text += "  INVALID INPUT (%s): motor released" % p.last_reason
+	if expanded:
+		text += "\n  Kp %.2f 1/s  Ki %.2f 1/s^2  Kd %.2f  |  error %+.4f rad  integral %+.4f rad s  terms P %+.3f  I %+.3f  D %+.3f rad/s  unsaturated %+.3f  limit +-%.2f rad/s  torque cap %.0f N m  updates %d" % [
+			p.kp, p.ki, p.kd, p.error, p.integral, p.p_term, p.i_term, p.d_term, p.unsaturated_output, p.output_max, c.spec.max_steering_torque, p.update_count]
+	return text
+
+
 func _exit_tree() -> void:
 	stop_recording()
 
@@ -403,6 +515,18 @@ func _unhandled_input(event: InputEvent) -> void:
 				hud.toggle_expanded()
 			OrbitFollowCamera.RESET_KEY:
 				_camera.reset_view()
+			KEY_F3:
+				pid_toggle()
+			KEY_F4:
+				pid_cycle_mode()
+			KEY_F5:
+				pid_select_next_parameter()
+			KEY_EQUAL, KEY_KP_ADD:
+				pid_adjust(1.0)
+			KEY_MINUS, KEY_KP_SUBTRACT:
+				pid_adjust(-1.0)
+			KEY_F6:
+				pid_reset()
 			KEY_N:
 				if paused and world != null and world.step():
 					_manual_steps += 1

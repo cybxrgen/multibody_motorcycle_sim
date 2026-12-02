@@ -65,9 +65,9 @@ func session_metadata(scene_path: String, prototype_id: String) -> Dictionary:
 	else:
 		meta["simulation"] = null
 		unavailable["simulation"] = "no world attached"
-	# No PID / controller exists in this project: the control path is the direct MotorcycleControls inputs.
+	# The recorder schema has no controller block (M2.5.4.4 added an optional steering-angle PID test mode that it does not record).
 	meta["controller"] = null
-	unavailable["controller"] = "no PID or other controller is implemented; inputs are the direct throttle / brake / steering of MotorcycleControls"
+	unavailable["controller"] = "controller state is not recorded: the M2.5.4.4 steering-angle PID test mode is not part of schema version 1, and steps[].inputs.steering is always the MANUAL steering input, also while the PID owns the steering hinge motor"
 	meta["git_commit"] = null
 	unavailable["git_commit"] = "not supplied: no build information file exists and the repository is not reliably readable at run time"
 	meta["input_semantics"] = "inputs are set once per rendered frame by the scene and consumed at every fixed step of that frame; each step record holds the values apply_forces() consumed in that step"

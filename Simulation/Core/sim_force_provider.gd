@@ -33,6 +33,13 @@ func is_valid() -> bool:
 	return validate().is_empty()
 
 
+## Called by SimWorld for every provider (enabled or not) when a fixed step is ABORTED by a numerical fault (M2.5.4.4). The world has
+## restored every body to its start-of-step state, so a provider that keeps per-step state (a controller integral) can undo the update it
+## made in the aborted step. Default: nothing. It must not touch bodies.
+func step_aborted() -> void:
+	pass
+
+
 ## Accumulates this step's forces/torques into the bodies. `dt` is the fixed timestep, `config` the world's SimConfig.
 func apply_forces(_dt: float, _config) -> void:
 	pass
