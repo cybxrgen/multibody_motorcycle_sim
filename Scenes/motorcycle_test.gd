@@ -19,7 +19,8 @@ extends Node3D
 ## step) that this scene feeds with normalized inputs read from the keyboard: W / Up throttle (axle torque on the rear wheel), S / Down
 ## brake (opposing torque on both wheels), A / Left and D / Right steering (steering-hinge motor, limited torque and angle). Releasing a
 ## key returns that input to zero (no torque; at zero steering the steering motor is released and the hinge is free). It is NOT an engine, clutch,
-## gearbox, drivetrain, brake system, rider or controller: no PID, no balancing, no countersteering.
+## gearbox, drivetrain, brake system or rider: no balancing, no countersteering. The manual path has no controller; the only closed-loop facility is the
+## TEMPORARY steering test modes of M2.5.4.4 (opened with F3): Disabled (no steering command, free hinge), Manual (A / D as above; the default) and Steering angle (a PID on the existing hinge motor). None is a rider model and none balances the chassis: there is no target-lean mode.
 ##
 ## NOT a ride, NOT self-balancing, NOT a complete tyre model: the patch is a compliant rigid-wheel contact model, not a deformable or empirical tyre,
 ## and it is not a roll-stability model (it only gives the contact its finite-width lateral lever arm); a riderless motorcycle has no rider, controller
@@ -39,6 +40,7 @@ extends Node3D
 ## L local axes, C COM markers, J anchors, F9 start / F10 stop the runtime performance recording (M2.5.4.2, JSON Lines under user://logs/; a
 ## status line is added to the label; observability only, no physics effect), G wireframe (off by default): the PHYSICAL collision boxes (the same MotorcycleCollisionBox objects that generate the
 ## box-ground contacts) in white, plus the finite-width tyre surfaces (front green, rear violet; geometry only, no wheel box), P contact-patch samples (candidates dim, active bright; read-only), F1 show/hide ALL diagnostics (the HUD panel with rendered FPS and frame time AND the detailed telemetry text; hidden by default, only the compact help line stays), F2 HUD compact/expanded (only while the diagnostics are shown),
+## F3 opens / closes the PID test panel (M2.5.4.4: a window-like panel with sliders to select the mode (Disabled, Manual, Steering angle), tune the steering-angle PID, reset and read the controller; a TEMPORARY steering test facility on the existing steering hinge motor, not a rider, not balancing),
 ## mouse drag orbit, wheel zoom, Home reset the orbit-follow camera (M2.5.4.3; the camera follows the interpolated published chassis pose, presentation only).
 
 const TireGeometry = preload("res://Simulation/Motorcycle/tire_geometry.gd")
@@ -57,6 +59,7 @@ const TelemetryProbe = preload("res://Simulation/Debug/motorcycle_telemetry_prob
 const OrbitFollowCamera = preload("res://Simulation/Presentation/orbit_follow_camera.gd")
 const GridFloor = preload("res://Simulation/Presentation/grid_floor.gd")
 const DebugHud = preload("res://Simulation/Debug/debug_hud.gd")
+const PidPanel = preload("res://Simulation/Debug/pid_panel.gd")
 
 ## Keyboard state -> normalized control inputs (throttle, brake, steering). Pure function of the pressed keys so it can be tested; physics code
 ## never polls the keyboard. `is_down` is a Callable(int keycode) -> bool. Steering: +1 = steer LEFT (the positive steering-hinge angle).
@@ -93,6 +96,10 @@ var _diag_label: Label = Label.new()  # detailed telemetry text, shown with the 
 var _manual_steps: int = 0
 var _markers: Array = []
 
+## M2.5.4.4 PID test panel (F3). Pure UI: the controller lives in assembly.controls (a force provider updated once per fixed step). The configuration survives a reset (R); the controller state does not.
+var pid_panel: PidPanel = PidPanel.new()
+var _pid_saved: Dictionary = {}
+
 
 func _ready() -> void:
 	add_child(renderer)
@@ -121,6 +128,7 @@ func _ready() -> void:
 	layer.add_child(texts)
 	add_child(layer)
 	add_child(hud)
+	add_child(pid_panel)
 	_build_scenario()
 	_snap_camera()
 
@@ -136,10 +144,19 @@ func _build_scenario() -> void:
 	# M2.5.3 Stage D: the wheels carry one distributed contact patch each (illustrative tread sections and patch parameters of the prototype);
 	# the tyre surfaces are drawn by the G wireframe, the patches' candidate / active samples by the P view.
 	var config = MotorcyclePrototype.config_with_patches()
+	if assembly != null and assembly.controls != null:
+		var cs = assembly.controls
+		_pid_saved = {"mode": cs.mode, "kp": cs.pid.kp, "ki": cs.pid.ki, "kd": cs.pid.kd, "setpoint": cs.pid.setpoint}
 	assembly = MotorcycleBuilder.build(config, world)
 	if assembly == null:
 		push_error("motorcycle_test: the assembly could not be built.")
 		return
+	if not _pid_saved.is_empty() and assembly.controls != null:  # the configuration survives a reset, the controller state does not
+		assembly.controls.pid.set_gains(_pid_saved.kp, _pid_saved.ki, _pid_saved.kd)
+		assembly.controls.set_pid_setpoint(_pid_saved.setpoint)
+		assembly.controls.set_mode(_pid_saved.mode)
+	if assembly.controls != null:
+		pid_panel.bind(assembly.controls)
 	renderer.world = world
 	debug_overlay.world = world
 	wireframe.setup(assembly)
@@ -210,10 +227,12 @@ func _process(delta: float) -> void:
 	wireframe.update_wireframe(alpha)
 	patch_view.update_patch_view(alpha)
 	_update_contact_markers(alpha)
+	if pid_panel.is_open():
+		pid_panel.refresh()
 	# Compact help / status label: always visible (essential controls and the recorder status only).
-	_label.text = "%s  [W/Up] throttle  [S/Down] brake  [A/Left] steer left  [D/Right] steer right  [Space] pause/resume  [N] step (paused)  [R] reset\n[L] local axes  [C] COM  [J] anchors  [G] collision-box + tyre wireframe: %s  [P] contact-patch samples: %s\n[F9] start recording  [F10] stop recording  -  %s\n[F1] diagnostics (HUD panel and telemetry text): %s  [F2] HUD compact/expanded  [Home] reset camera  mouse drag orbit, wheel zoom (camera follows the chassis)" % [
+	_label.text = "%s  [W/Up] throttle  [S/Down] brake  [A/Left] steer left  [D/Right] steer right  [Space] pause/resume  [N] step (paused)  [R] reset\n[L] local axes  [C] COM  [J] anchors  [G] collision-box + tyre wireframe: %s  [P] contact-patch samples: %s\n[F9] start recording  [F10] stop recording  -  %s\n[F1] diagnostics (HUD panel and telemetry text): %s  [F2] HUD compact/expanded  [F3] PID panel: %s  [Home] reset camera  mouse drag orbit, wheel zoom (camera follows the chassis)" % [
 		"PAUSED" if paused else "running", "ON" if wireframe.enabled else "off", "ON" if patch_view.enabled else "off", recorder.status_text(),
-		"ON" if hud.hud_visible else "off"]
+		"ON" if hud.hud_visible else "off", "open" if pid_panel.is_open() else "closed"]
 	# Telemetry text: shown and built only while the diagnostics are enabled (F1), compact or expanded (F2) exactly like the HUD panel.
 	_diag_label.visible = hud.hud_visible
 	if hud.hud_visible:
@@ -403,6 +422,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				hud.toggle_expanded()
 			OrbitFollowCamera.RESET_KEY:
 				_camera.reset_view()
+			KEY_F3:
+				pid_panel.toggle()
 			KEY_N:
 				if paused and world != null and world.step():
 					_manual_steps += 1
