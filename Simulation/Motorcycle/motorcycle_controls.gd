@@ -102,6 +102,27 @@ var last_applied_throttle: float = 0.0
 var last_applied_brake: float = 0.0
 var last_applied_steering: float = 0.0
 
+## M2.5.4.5 steering-state diagnostics for observers, same contract as the last_applied_* inputs above: written ONLY at the end of apply_forces()
+## (the mode that step consumed, the hinge motor command it left in the joint, and, only in STEERING_ANGLE, the PID update it made), never read
+## back into the physics, and not changed by anything that happens after apply_forces() (a later set_mode(), set_pid_*() or a direct write to the
+## joint). The PID snapshot is meaningful only when last_applied_mode == Mode.STEERING_ANGLE; in the other modes it is left as it was.
+## Units: rad (setpoint, measurement, error), rad/s (output, unsaturated output, motor target speed), N m (motor torque cap).
+var last_applied_mode: int = Mode.MANUAL
+var last_applied_motor_enabled: bool = false
+var last_applied_motor_target_speed: float = 0.0
+var last_applied_motor_max_torque: float = 0.0
+var last_applied_pid_setpoint: float = 0.0
+var last_applied_pid_measurement: float = 0.0
+var last_applied_pid_error: float = 0.0
+var last_applied_pid_output: float = 0.0
+var last_applied_pid_unsaturated_output: float = 0.0
+var last_applied_pid_saturation: int = 0
+var last_applied_pid_valid: bool = false
+
+## Emitted by set_mode() after an ACTUAL change of the mode (never for a repeated selection and never for a refused one). Connected only by
+## observers (the telemetry probe); nothing in the physics depends on it.
+signal mode_changed(previous_mode: int, new_mode: int)
+
 
 ## Builds the controls for an assembly (a MotorcycleAssembly) and a control spec. Returns null (with an error) for invalid input.
 static func create(assembly, p_spec):
@@ -196,6 +217,7 @@ func set_mode(p_mode: int) -> bool:
 		return false
 	if p_mode == mode:
 		return true
+	var previous_mode: int = mode
 	mode = p_mode
 	pid.set_enabled(false)
 	pid.reset()
@@ -203,6 +225,7 @@ func set_mode(p_mode: int) -> bool:
 	if mode == Mode.STEERING_ANGLE:
 		pid.set_output_limits(-spec.max_steering_rate, spec.max_steering_rate)
 		pid.set_enabled(true)
+	mode_changed.emit(previous_mode, mode)
 	return true
 
 
@@ -271,6 +294,24 @@ func apply_forces(dt: float, _config) -> void:
 				steering_joint.motor_max_torque = spec.max_steering_torque
 			else:
 				release_motor()  # invalid measurement or configuration: never hold an unintended target
+	_snapshot_applied_steering()
+
+
+## Copies what this step consumed (mode, hinge motor command, PID update) into the last_applied_* diagnostics. Reads the joint and the PID, writes
+## only those diagnostics.
+func _snapshot_applied_steering() -> void:
+	last_applied_mode = mode
+	last_applied_motor_enabled = steering_joint.motor_enabled
+	last_applied_motor_target_speed = steering_joint.motor_target_speed
+	last_applied_motor_max_torque = steering_joint.motor_max_torque
+	if mode == Mode.STEERING_ANGLE:
+		last_applied_pid_setpoint = pid.setpoint
+		last_applied_pid_measurement = pid.measurement
+		last_applied_pid_error = pid.error
+		last_applied_pid_output = pid.output
+		last_applied_pid_unsaturated_output = pid.unsaturated_output
+		last_applied_pid_saturation = pid.saturation
+		last_applied_pid_valid = pid.valid_last
 
 
 ## Applies the opposing brake torque (see header); returns its magnitude.
