@@ -1,11 +1,12 @@
 extends CanvasLayer
-## Window-like panel for the TEMPORARY PID test controller (M2.5.4.4): mode selector (Disabled, Steering angle, Target lean), SLIDERS for the
-## parameters of the selected mode (no number / text fields), reset button and live readouts.
+## Window-like panel for the TEMPORARY steering test facility (M2.5.4.4): mode selector (Disabled, Manual, Steering angle), SLIDERS for the
+## steering-angle PID (setpoint, Kp, Ki, Kd; no number / text fields), reset button and live readouts of the mode, the PID and the hinge motor.
 ## Presentation and input only. It owns no simulation state: widgets call the validated API of MotorcycleControls (set_mode, set_pid_setpoint,
-## set_pid_gains, set_lean_*, reset_pid) and refresh() READS the controller's diagnostics; it never touches a body, a joint or the world. Hidden by default;
+## set_pid_gains, reset_pid) and refresh() READS the controller's diagnostics; it never touches a body, a joint or the world. Hidden by default;
 ## the scene toggles it with F3. The title bar drags the window, the X button closes it. Not a rider model and not the control architecture.
 
-const MODE_NAMES: Array = ["Disabled", "Steering angle (PID)", "Target lean (PID)"]
+## Index = MotorcycleControls.Mode value (DISABLED, MANUAL, STEERING_ANGLE).
+const MODE_NAMES: Array = ["Disabled", "Manual", "Steering angle (PID)"]
 const WIDTH: float = 330.0
 
 var panel: PanelContainer = PanelContainer.new()
@@ -14,9 +15,6 @@ var setpoint_slider: HSlider = HSlider.new()
 var kp_slider: HSlider = HSlider.new()
 var ki_slider: HSlider = HSlider.new()
 var kd_slider: HSlider = HSlider.new()
-var lean_max_slider: HSlider = HSlider.new()
-var lean_rate_slider: HSlider = HSlider.new()
-var torque_slider: HSlider = HSlider.new()
 ## Rows (caption + slider + value label) by slider, so a mode can show or hide whole rows.
 var _rows: Dictionary = {}
 var _value_labels: Dictionary = {}
@@ -66,7 +64,7 @@ func _ensure_built() -> void:
 	bar.add_child(close_button)
 	box.add_child(bar)
 	var note: Label = Label.new()
-	note.text = "Temporary test facility: not a rider model, does not balance (lean mode only steers)."
+	note.text = "Temporary steering test facility: not a rider model, does not balance. Every mode acts only through the steering hinge motor."
 	note.add_theme_font_size_override("font_size", 11)
 	note.modulate = Color(1, 1, 1, 0.6)
 	box.add_child(note)
@@ -89,12 +87,9 @@ func _ensure_built() -> void:
 	box.add_child(HSeparator.new())
 	# Parameters (sliders; which ones are visible depends on the mode, see _update_rows).
 	_add_slider(box, "Setpoint [deg]", setpoint_slider, -30.0, 30.0, 0.5, _on_setpoint_changed, "%+.1f")
-	_add_slider(box, "Max lean [deg]", lean_max_slider, 5.0, 60.0, 1.0, _on_lean_max_changed, "%.0f")
-	_add_slider(box, "Lean rate [deg/s]", lean_rate_slider, 5.0, 180.0, 1.0, _on_lean_rate_changed, "%.0f")
 	_add_slider(box, "Kp", kp_slider, 0.0, 50.0, 0.5, _on_gain_changed, "%.1f")
 	_add_slider(box, "Ki", ki_slider, 0.0, 50.0, 0.5, _on_gain_changed, "%.1f")
 	_add_slider(box, "Kd", kd_slider, 0.0, 5.0, 0.05, _on_gain_changed, "%.2f")
-	_add_slider(box, "Torque limit [N m]", torque_slider, 1.0, 40.0, 0.5, _on_torque_limit_changed, "%.1f")
 	reset_button.text = "Reset controller state"
 	reset_button.focus_mode = Control.FOCUS_NONE
 	reset_button.pressed.connect(_on_reset_pressed)
@@ -141,38 +136,11 @@ func _show_value(slider: HSlider, value: float) -> void:
 	_value_labels[slider].text = _units[slider] % value
 
 
-## Shows only the rows that belong to the selected mode and sets the slider ranges of the gains for that mode.
+## Shows the PID rows (setpoint, Kp, Ki, Kd) only while the Steering angle mode is selected; Disabled and Manual have no PID parameters.
 func _update_rows() -> void:
-	var m: int = controls.mode if controls != null else 0
-	var angle: bool = m == 1  # STEERING_ANGLE
-	var lean: bool = m == 2  # TARGET_LEAN
-	for s in [setpoint_slider]:
+	var angle: bool = controls != null and controls.mode == controls.Mode.STEERING_ANGLE
+	for s in [setpoint_slider, kp_slider, ki_slider, kd_slider]:
 		_rows[s].visible = angle
-	for s in [lean_max_slider, lean_rate_slider, torque_slider]:
-		_rows[s].visible = lean
-	for s in [kp_slider, ki_slider, kd_slider]:
-		_rows[s].visible = angle or lean
-	# Changing a range clamps the value and would EMIT value_changed (rewriting the other mode's gains): block the signals here.
-	for g in [kp_slider, ki_slider, kd_slider, torque_slider]:
-		g.set_block_signals(true)
-	if lean:  # torque gains: N m / rad, N m / (rad s), N m s / rad
-		kp_slider.max_value = 400.0
-		ki_slider.max_value = 200.0
-		kd_slider.max_value = 60.0
-		kp_slider.step = 1.0
-		ki_slider.step = 1.0
-		kd_slider.step = 0.5
-		if controls != null:
-			torque_slider.max_value = controls.spec.max_steering_torque
-	else:  # rate gains: 1/s, 1/s^2, dimensionless
-		kp_slider.max_value = 50.0
-		ki_slider.max_value = 50.0
-		kd_slider.max_value = 5.0
-		kp_slider.step = 0.5
-		ki_slider.step = 0.5
-		kd_slider.step = 0.05
-	for g in [kp_slider, ki_slider, kd_slider, torque_slider]:
-		g.set_block_signals(false)
 	_keep_on_screen()
 
 
@@ -199,14 +167,10 @@ func sync_widgets() -> void:
 		return
 	mode_option.select(controls.mode)
 	_update_rows()
-	var p = controls.active_pid()
 	_set_slider(setpoint_slider, rad_to_deg(controls.pid.setpoint))
-	_set_slider(kp_slider, p.kp)
-	_set_slider(ki_slider, p.ki)
-	_set_slider(kd_slider, p.kd)
-	_set_slider(lean_max_slider, rad_to_deg(controls.lean_max_angle))
-	_set_slider(lean_rate_slider, rad_to_deg(controls.lean_rate))
-	_set_slider(torque_slider, controls.lean_torque_limit)
+	_set_slider(kp_slider, controls.pid.kp)
+	_set_slider(ki_slider, controls.pid.ki)
+	_set_slider(kd_slider, controls.pid.kd)
 
 
 func _set_slider(slider: HSlider, value: float) -> void:
@@ -244,20 +208,22 @@ func is_open() -> bool:
 func refresh() -> void:
 	if controls == null or not _built:
 		return
-	var active: bool = controls.is_pid_active()
-	var lean: bool = controls.is_lean_active()
-	if lean:
-		authority_label.text = "Steering is PID TORQUE on the hinge: A/D set the TARGET LEAN (countersteering)"
-	elif active:
+	var m: int = controls.mode
+	if m == controls.Mode.STEERING_ANGLE:
 		authority_label.text = "Steering is PID-CONTROLLED (keys A/D ignored)"
+		authority_label.modulate = Color(1.0, 0.8, 0.3)
+	elif m == controls.Mode.MANUAL:
+		authority_label.text = "Steering is MANUAL (keys A/D drive the hinge motor)"
+		authority_label.modulate = Color(0.6, 0.9, 0.6)
 	else:
-		authority_label.text = "Steering is MANUAL (keys A/D)"
-	authority_label.modulate = Color(1.0, 0.8, 0.3) if active else Color(0.6, 0.9, 0.6)
-	if not active:
-		readout_label.text = "PID disabled. Select a PID mode to close the loop."
+		authority_label.text = "Steering is DISABLED (no steering command, keys A/D ignored)"
+		authority_label.modulate = Color(0.75, 0.75, 0.75)
+	var motor: String = _motor_text()
+	if m == controls.Mode.DISABLED:
+		readout_label.text = "Facility disabled: the PID is off and the steering motor is released.\n%s" % motor
 		return
-	if lean:
-		_refresh_lean()
+	if m == controls.Mode.MANUAL:
+		readout_label.text = "Manual steering input %+.2f (A/D)\nThe PID is idle; select Steering angle to close the loop.\n%s" % [controls.steering, motor]
 		return
 	var pid = controls.pid
 	var limit_text: String = "not limited"
@@ -265,27 +231,20 @@ func refresh() -> void:
 		limit_text = "LIMITED at +%.2f rad/s" % pid.output_max
 	elif pid.saturation < 0:
 		limit_text = "LIMITED at %.2f rad/s" % pid.output_min
-	var text: String = "Setpoint  %+.3f rad (%+.1f deg)\nMeasured  %+.3f rad (%+.1f deg)\nError     %+.4f rad\nIntegral  %+.4f rad s\nOutput    %+.3f rad/s (motor rate)  %s\nTerms     P %+.3f  I %+.3f  D %+.3f rad/s\nTorque cap %.0f N m   updates %d" % [
+	var text: String = "Setpoint  %+.3f rad (%+.1f deg)\nMeasured  %+.3f rad (%+.1f deg)\nError     %+.4f rad\nIntegral  %+.4f rad s\nOutput    %+.3f rad/s (motor rate)  %s\nTerms     P %+.3f  I %+.3f  D %+.3f rad/s\nTorque cap %.0f N m   updates %d\n%s" % [
 		pid.setpoint, rad_to_deg(pid.setpoint), pid.measurement, rad_to_deg(pid.measurement), pid.error, pid.integral, pid.output, limit_text,
-		pid.p_term, pid.i_term, pid.d_term, controls.spec.max_steering_torque, pid.update_count]
+		pid.p_term, pid.i_term, pid.d_term, controls.spec.max_steering_torque, pid.update_count, motor]
 	if not pid.valid_last:
 		text += "\nINVALID INPUT: %s (motor released)" % pid.last_reason
 	readout_label.text = text
 
 
-func _refresh_lean() -> void:
-	var pid = controls.lean_pid
-	var limit_text: String = "not limited"
-	if pid.saturation > 0:
-		limit_text = "LIMITED at +%.1f N m" % pid.output_max
-	elif pid.saturation < 0:
-		limit_text = "LIMITED at %.1f N m" % pid.output_min
-	var text: String = "Target lean %+.1f deg (+ = left)\nLean        %+.1f deg\nError       %+.2f deg\nPID output  %+.2f N m  %s\nHinge torque %+.2f N m (steer left +)  steering %+.1f deg\nTerms       P %+.2f  I %+.2f  D %+.2f N m   updates %d" % [
-		rad_to_deg(controls.lean_target), rad_to_deg(controls.lean_measured), rad_to_deg(pid.error), pid.output, limit_text,
-		controls.last_steering_torque, rad_to_deg(controls.steering_joint.angle()), pid.p_term, pid.i_term, pid.d_term, pid.update_count]
-	if not pid.valid_last:
-		text += "\nINVALID INPUT: %s (no torque applied)" % pid.last_reason
-	readout_label.text = text
+## State of the steering hinge motor (the only steering actuator), read from the joint.
+func _motor_text() -> String:
+	var j = controls.steering_joint
+	if not j.motor_enabled:
+		return "Hinge motor: RELEASED (free hinge)"
+	return "Hinge motor: ENABLED, target %+.3f rad/s, cap %.0f N m" % [j.motor_target_speed, j.motor_max_torque]
 
 
 func _on_mode_selected(index: int) -> void:
@@ -302,21 +261,6 @@ func _on_setpoint_changed(value_deg: float) -> void:
 
 func _on_gain_changed(_value: float) -> void:
 	if controls != null and not controls.set_pid_gains(kp_slider.value, ki_slider.value, kd_slider.value):
-		sync_widgets()
-
-
-func _on_lean_max_changed(value_deg: float) -> void:
-	if controls != null and not controls.set_lean_max_angle(deg_to_rad(value_deg)):
-		sync_widgets()
-
-
-func _on_lean_rate_changed(value_deg: float) -> void:
-	if controls != null and not controls.set_lean_rate(deg_to_rad(value_deg)):
-		sync_widgets()
-
-
-func _on_torque_limit_changed(value: float) -> void:
-	if controls != null and not controls.set_lean_torque_limit(value):
 		sync_widgets()
 
 

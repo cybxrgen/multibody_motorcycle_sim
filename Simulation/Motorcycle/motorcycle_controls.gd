@@ -1,8 +1,8 @@
 extends "res://Simulation/Core/sim_force_provider.gd"
 ## Basic direct controls of the motorcycle (M2.5.2): normalized throttle, brake and steering inputs turned into physics every FIXED
 ## step. A direct input-to-physics interface, NOT a powertrain, engine, brake system or rider (the manual path has no controller, no countersteering, no
-## balancing; the optional TEMPORARY steering-angle PID test mode of M2.5.4.4 is described further below and is off by default). It is a generic SimForceProvider: the world calls apply_forces() once per fixed step (never once per render frame), it only
-## uses the bodies' torque API and the existing steering hinge motor, it never writes poses or velocities, and the physics code never
+## balancing; the TEMPORARY steering operating modes of M2.5.4.4 (Disabled, Manual, Steering angle) are described further below; Manual is the default and is the behaviour described here). It is a generic SimForceProvider: the world calls apply_forces() once per fixed step (never once per render frame), it only
+## uses the torque API for the wheel / carrier pairs of drive and brake and the existing steering hinge motor for steering (never a chassis or steering-body force or torque), it never writes poses or velocities, and the physics code never
 ## reads the keyboard (the scene translates keys into set_inputs()).
 ##
 ## Inputs (validated, never clamped): throttle in [0, 1], brake in [0, 1], steering in [-1, 1] (+1 = steer LEFT: positive steering-hinge
@@ -39,36 +39,31 @@ extends "res://Simulation/Core/sim_force_provider.gd"
 ## pushes through a stop) and the motor is part of the hinge constraint, so the hinge itself is never bypassed.
 ## Disabling the provider (enabled = false) or removing it leaves the last motor command in the hinge: use release_motor().
 
-## ---- Test controller modes (M2.5.4.4): TEMPORARY interactive PID experiments, NOT the rider-control architecture ----
-## mode DISABLED: no PID command exists; the manual path above is the only steering authority (the PIDs are off and their state is cleared).
-##                (The former MANUAL mode was identical to DISABLED and has been removed.)
+## ---- Steering operating modes (M2.5.4.4): TEMPORARY interactive steering-test facility, NOT the rider-control architecture ----
+## Three explicit modes select who may command the steering hinge motor. All three use the SAME actuator: the existing steering HingeJoint motor
+## (a velocity servo row of the constraint solver with a torque cap and the hinge's angle limits). No mode applies a force or a torque to the
+## chassis or to the steering body, writes a velocity, an angular velocity or an orientation, or has any other actuator path.
+## mode DISABLED:  the facility is switched off and NOBODY commands the steering actuator: the PID is off (state cleared), the manual steering
+##                 input is NOT used, and the motor is released every fixed step (release_motor(): disabled, target 0, cap 0), so the hinge is a
+##                 free hinge. Throttle and brake are not steering and stay as above.
+## mode MANUAL:    explicit manual steering authority (the default; the behaviour of M2.5.2 / M2.5.4.1, unchanged). The manual steering input
+##                 s in [-1, 1] commands the hinge motor as described under "Steering" above (s != 0: target rate s * max_steering_rate, cap
+##                 max_steering_torque; s == 0: released). The PID is idle (off, state cleared).
 ## mode STEERING_ANGLE: closed loop on the existing steering hinge motor and nothing else.
 ##   setpoint     steering-hinge angle, rad (+ = steer LEFT, same sign as the manual input; |setpoint| <= steering_limit when a limit is configured)
 ##   measurement  steering_joint.angle(), rad, sampled at the START of each fixed step (continuous hinge angle)
 ##   PID output   hinge motor target rate, rad/s, clamped to [-max_steering_rate, +max_steering_rate]
 ##   actuator     the SAME hinge motor the manual steering uses: motor_enabled = true, motor_target_speed = output, motor_max_torque =
 ##                max_steering_torque (an unchanged torque cap) and the hinge's angle limits still apply. Nothing else is commanded.
-## mode TARGET_LEAN : the keys A/D (manual steering input s in [-1, 1], +1 = LEFT) select a TARGET LEAN ANGLE and a PID steers the
-##   front end by TORQUE on the existing steering hinge to reach it. The turn is made by countersteering; nothing balances the chassis from outside.
-##   lean         roll angle of the chassis about its own heading, rad, + = leaning LEFT: lean = atan2(up . left_h, up . Y) with up = R_chassis Y and
-##                left_h = Y x h, h the horizontal projection of the chassis forward axis (-Z). Pitch does not enter. Sampled at the START of the step.
-##   target       s * lean_max_angle, approached with a rate limit lean_rate (rad/s) per fixed step (a slew of the SETPOINT only: no filter on any
-##                force). Released keys (s = 0) command target lean 0, i.e. wings level.
-##   PID          lean_pid: error e = target - lean, output u in N m, limited to +-lean_torque_limit (<= max_steering_torque). u > 0 asks for MORE
-##                left lean.
-##   actuator     steering torque  tau = -u  (positive tau = steer LEFT) applied as an equal and opposite pair about the hinge axis a:
-##                +tau a on the steering assembly and -tau a on the chassis (the same internal-pair pattern as the drive torque; zero net external
-##                torque, zero force). The velocity motor is OFF (released) and the hinge's angle limits still apply (they are solver rows).
-##                The minus sign IS the countersteer: wanting more left lean pushes the front end to the RIGHT, which makes the machine fall into
-##                the left turn; leaning further than the target steers INTO the lean, which is also what keeps the machine up. Both effects come from
-##                the one law and the physics (gyroscopic and caster / trail torques and the tyre lateral force), nothing else.
-##   NOT done      no force, torque, impulse, velocity or pose is ever written on the chassis other than the hinge reaction -tau a; no lean clamp, no
-##                virtual wheels, no roll lock. At low speed the steering cannot stabilize the machine (physics, documented limitation).
+## Gains: Kp rad/s per rad (1/s), Ki 1/s^2, Kd rad/s per (rad/s) (dimensionless; on the measurement).
+## While STEERING_ANGLE is active the manual STEERING input is ignored (the PID owns the hinge motor); manual throttle and brake are unchanged.
 ## One PID update per fixed step (apply_forces), none while the world does not step (pause) and none per render frame. An invalid PID update
-## (non-finite measurement, invalid gains) applies ZERO torque (and releases the motor in STEERING_ANGLE). Leaving a mode releases the motor and
-## clears the PID states. While a PID mode is active the manual STEERING input is not a hinge command (angle mode ignores it; lean mode reads it
-## as the target lean); manual throttle and brake are unchanged.
-enum Mode { DISABLED, STEERING_ANGLE, TARGET_LEAN }
+## (non-finite measurement, invalid gains) releases the motor instead of holding an unintended target. Every mode change (and leaving a mode in
+## any way) releases the motor and clears the PID state, so no command of the previous mode survives; the new mode commands the motor at its
+## first fixed step. The facility NEVER touches a body: no force, torque, impulse, velocity or pose; the only effect on the machine is through the
+## hinge motor row of the existing solver. There is NO target-lean mode, no chassis-lean measurement and no automatic balancing: the machine keeps
+## its natural roll response and nothing drives it back toward upright. This is not a rider model, not countersteering behaviour and not self-balancing.
+enum Mode { DISABLED, MANUAL, STEERING_ANGLE }
 
 ## Fraction of the one-step stopping torque the brake may use. The two-body reduced inertia is only a prediction (the hinge and suspension
 ## couple the carrier to the rest of the machine; measured overshoot with the full cap: ~1 % of the initial spin), so the cap leaves a factor 2
@@ -88,23 +83,11 @@ var front_wheel = null
 var rear_wheel = null
 var steering_joint = null
 
-## M2.5.4.4 test controller (see the header). `pid` is a generic PidController; it is only enabled in STEERING_ANGLE mode.
+## M2.5.4.4 steering test facility (see the header). `pid` is a generic PidController; it is only enabled in STEERING_ANGLE mode.
 const PidController = preload("res://Simulation/Control/pid_controller.gd")
 var pid = PidController.new()
-var mode: int = Mode.DISABLED
-
-## Target-lean mode. `lean_pid` is a second generic PidController (units: E = rad of lean, U = N m of steering torque).
-var lean_pid = PidController.new()
-const DEFAULT_LEAN_MAX_ANGLE: float = 0.35  # rad (~20 deg)
-const DEFAULT_LEAN_RATE: float = 0.6  # rad/s of setpoint slew
-var lean_max_angle: float = DEFAULT_LEAN_MAX_ANGLE
-var lean_rate: float = DEFAULT_LEAN_RATE
-var lean_torque_limit: float = 0.0  # N m, set from the spec in _configure_pid()
-var lean_target: float = 0.0  # slewed target lean, rad (diagnostic + state)
-var lean_measured: float = 0.0
-var last_steering_torque: float = 0.0  # N m applied about the hinge in the last step (+ = steer left)
-var _cp_lean_target: float = 0.0
-## Number of PID updates made in apply_forces() (one per fixed step while in a PID mode).
+var mode: int = Mode.MANUAL
+## Number of PID updates made in apply_forces() (one per fixed step while in STEERING_ANGLE mode).
 var pid_step_count: int = 0
 
 ## Torque / command applied in the last evaluated step (read-only diagnostics).
@@ -175,8 +158,6 @@ func validate() -> PackedStringArray:
 		errors.append_array(spec.validate())
 	if mode == Mode.STEERING_ANGLE:
 		errors.append_array(pid.validate())
-	elif mode == Mode.TARGET_LEAN:
-		errors.append_array(lean_pid.validate())
 	return errors
 
 
@@ -195,69 +176,33 @@ func release_motor() -> void:
 		steering_joint.motor_max_torque = 0.0
 
 
-## Default PID configuration. Steering angle: output limits = the spec's steering rate, Kp 8 1/s, Ki 0, Kd 0, setpoint 0 rad. Target lean:
-## torque limit = the spec's steering torque cap, Kp 120 N m/rad, Ki 40 N m/(rad s), Kd 15 N m s/rad.
+## Default PID configuration. Steering angle: output limits = the spec's steering rate, Kp 8 1/s, Ki 0, Kd 0, setpoint 0 rad.
 func _configure_pid() -> void:
 	pid.set_output_limits(-spec.max_steering_rate, spec.max_steering_rate)
 	pid.set_gains(8.0, 0.0, 0.0)
 	pid.set_setpoint(0.0)
 	pid.set_enabled(false)
-	lean_torque_limit = spec.max_steering_torque
-	lean_pid.set_output_limits(-lean_torque_limit, lean_torque_limit)
-	lean_pid.set_gains(120.0, 40.0, 15.0)
-	lean_pid.set_setpoint(0.0)
-	lean_pid.set_enabled(false)
-
-
-## Lean angle of a chassis body (see the header): rad, + = leaning LEFT, 0 when upright, independent of pitch and heading.
-static func lean_angle_of(body) -> float:
-	var up: Vector3 = body.orientation * Vector3.UP
-	var fwd: Vector3 = body.orientation * Vector3.FORWARD
-	var h: Vector3 = fwd - Vector3.UP * fwd.dot(Vector3.UP)
-	if h.length_squared() < 1.0e-12:
-		return 0.0  # chassis pointing straight up / down: heading undefined
-	h = h.normalized()
-	var left_h: Vector3 = Vector3.UP.cross(h)
-	return atan2(up.dot(left_h), up.dot(Vector3.UP))
 
 
 func is_pid_active() -> bool:
-	return mode == Mode.STEERING_ANGLE or mode == Mode.TARGET_LEAN
+	return mode == Mode.STEERING_ANGLE
 
 
-func is_lean_active() -> bool:
-	return mode == Mode.TARGET_LEAN
-
-
-## The PID the panel and the setpoint / gain setters address in the current mode (the angle PID when no PID mode is selected).
-func active_pid():
-	return lean_pid if mode == Mode.TARGET_LEAN else pid
-
-
-## Selects the mode. Every change clears the PID states; leaving a PID mode releases the steering motor (no held target) and the torque is simply
-## not applied any more. Returns false (nothing changed) for an unknown mode. Selecting the current mode changes nothing.
+## Selects the mode. Every actual change clears the PID state, switches the PID off (STEERING_ANGLE switches it on) and releases the steering
+## motor, so no command or held target of the previous mode survives; the new mode commands the motor at the next fixed step. Returns false
+## (nothing changed) for an unknown mode. Selecting the current mode changes nothing.
 func set_mode(p_mode: int) -> bool:
-	if p_mode != Mode.DISABLED and p_mode != Mode.STEERING_ANGLE and p_mode != Mode.TARGET_LEAN:
+	if p_mode != Mode.DISABLED and p_mode != Mode.MANUAL and p_mode != Mode.STEERING_ANGLE:
 		return false
 	if p_mode == mode:
 		return true
-	var was_pid: bool = is_pid_active()
 	mode = p_mode
 	pid.set_enabled(false)
 	pid.reset()
-	lean_pid.set_enabled(false)
-	lean_pid.reset()
-	lean_target = 0.0
-	lean_measured = 0.0
-	last_steering_torque = 0.0
-	if was_pid:
-		release_motor()
+	release_motor()
 	if mode == Mode.STEERING_ANGLE:
 		pid.set_output_limits(-spec.max_steering_rate, spec.max_steering_rate)
 		pid.set_enabled(true)
-	elif mode == Mode.TARGET_LEAN:
-		lean_pid.set_output_limits(-lean_torque_limit, lean_torque_limit)
-		lean_pid.set_enabled(true)
 	return true
 
 
@@ -268,50 +213,23 @@ func set_pid_setpoint(p_setpoint: float) -> bool:
 	return pid.set_setpoint(p_setpoint)
 
 
-## Gains of the ACTIVE PID (angle PID unless TARGET_LEAN is selected).
+## Gains of the steering-angle PID (validated, never clamped; false = nothing changed).
 func set_pid_gains(p_kp: float, p_ki: float, p_kd: float) -> bool:
-	return active_pid().set_gains(p_kp, p_ki, p_kd)
+	return pid.set_gains(p_kp, p_ki, p_kd)
 
 
-## Target-lean parameters (validated, never clamped; false = nothing changed): maximum lean at full A/D input (0 < angle <= 1.2 rad), setpoint
-## slew rate (rad/s, > 0) and the torque limit (N m, 0 < limit <= the spec's max_steering_torque).
-func set_lean_max_angle(p_angle: float) -> bool:
-	if not (is_finite(p_angle) and p_angle > 0.0 and p_angle <= 1.2):
-		return false
-	lean_max_angle = p_angle
-	return true
-
-
-func set_lean_rate(p_rate: float) -> bool:
-	if not (is_finite(p_rate) and p_rate > 0.0):
-		return false
-	lean_rate = p_rate
-	return true
-
-
-func set_lean_torque_limit(p_limit: float) -> bool:
-	if not (is_finite(p_limit) and p_limit > 0.0 and p_limit <= spec.max_steering_torque):
-		return false
-	if not lean_pid.set_output_limits(-p_limit, p_limit):
-		return false
-	lean_torque_limit = p_limit
-	return true
-
-
-## Clears the PID states (integral, derivative memory, diagnostics, lean target slew); the mode and the configuration stay. Releases nothing.
+## Clears the PID state (integral, derivative memory, diagnostics); the mode and the configuration stay. In STEERING_ANGLE the motor command
+## that was computed from the cleared state is released too (the next fixed step commands it again from a clean state); in the other modes
+## the motor is not owned by the PID and is left alone.
 func reset_pid() -> void:
 	pid.reset()
-	lean_pid.reset()
-	lean_target = 0.0
-	lean_measured = 0.0
-	last_steering_torque = 0.0
+	if mode == Mode.STEERING_ANGLE:
+		release_motor()
 
 
 ## Rolls back the PID update of a step the world aborted (SimForceProvider.step_aborted).
 func step_aborted() -> void:
 	pid.rollback()
-	if lean_pid.rollback():
-		lean_target = _cp_lean_target
 
 
 func apply_forces(dt: float, _config) -> void:
@@ -331,48 +249,28 @@ func apply_forces(dt: float, _config) -> void:
 	# Brakes (both wheels).
 	last_front_brake_torque = _apply_brake(front_wheel, fork_slider, brake * spec.max_front_brake_torque, dt)
 	last_rear_brake_torque = _apply_brake(rear_wheel, swingarm, brake * spec.max_rear_brake_torque, dt)
-	# Steering: hinge motor command (fixed-step cadence: set here once per step). Neutral input releases the motor (free hinge).
-	last_steering_torque = 0.0
-	if mode == Mode.TARGET_LEAN:
-		_apply_target_lean(dt)
-	elif mode == Mode.STEERING_ANGLE:
-		# Closed loop (M2.5.4.4): measure, update the PID with the FIXED dt, command the existing hinge motor. One update per fixed step.
-		pid.checkpoint()
-		pid.update(steering_joint.angle(), dt)
-		pid_step_count += 1
-		if pid.valid_last:
-			steering_joint.motor_enabled = true
-			steering_joint.motor_target_speed = pid.output
-			steering_joint.motor_max_torque = spec.max_steering_torque
-		else:
-			release_motor()  # invalid measurement or configuration: never hold an unintended target
-	elif steering != 0.0:
-		steering_joint.motor_enabled = true
-		steering_joint.motor_target_speed = steering * spec.max_steering_rate
-		steering_joint.motor_max_torque = spec.max_steering_torque
-	else:
-		release_motor()
-
-
-## Target-lean step (see header): slew the target, update the PID once with the FIXED dt, apply the countersteering torque pair on the hinge.
-func _apply_target_lean(dt: float) -> void:
-	release_motor()  # the velocity motor never acts in this mode: the hinge is driven by torque only
-	_cp_lean_target = lean_target
-	lean_pid.checkpoint()
-	var raw: float = steering * lean_max_angle
-	var max_step: float = lean_rate * dt
-	lean_target += clampf(raw - lean_target, -max_step, max_step)
-	lean_pid.set_setpoint(lean_target)
-	lean_measured = lean_angle_of(chassis)
-	lean_pid.update(lean_measured, dt)
-	pid_step_count += 1
-	if not lean_pid.valid_last:
-		return  # invalid measurement or configuration: no torque
-	var tau: float = -lean_pid.output  # countersteer: more left lean wanted -> steer RIGHT
-	var axis: Vector3 = chassis.orientation * steering_joint.local_axis_a
-	steering_body.apply_torque(axis * tau)
-	chassis.apply_torque(-axis * tau)
-	last_steering_torque = tau
+	# Steering: the hinge motor is the only steering actuator in every mode (fixed-step cadence: set here once per step).
+	match mode:
+		Mode.DISABLED:
+			release_motor()  # nobody commands the steering actuator: a free hinge
+		Mode.MANUAL:
+			if steering != 0.0:
+				steering_joint.motor_enabled = true
+				steering_joint.motor_target_speed = steering * spec.max_steering_rate
+				steering_joint.motor_max_torque = spec.max_steering_torque
+			else:
+				release_motor()  # neutral input: a free hinge, not a zero-target servo
+		Mode.STEERING_ANGLE:
+			# Closed loop (M2.5.4.4): measure, update the PID with the FIXED dt, command the existing hinge motor. One update per fixed step.
+			pid.checkpoint()
+			pid.update(steering_joint.angle(), dt)
+			pid_step_count += 1
+			if pid.valid_last:
+				steering_joint.motor_enabled = true
+				steering_joint.motor_target_speed = pid.output
+				steering_joint.motor_max_torque = spec.max_steering_torque
+			else:
+				release_motor()  # invalid measurement or configuration: never hold an unintended target
 
 
 ## Applies the opposing brake torque (see header); returns its magnitude.

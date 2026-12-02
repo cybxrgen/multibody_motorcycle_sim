@@ -1,7 +1,8 @@
 extends "res://Tests/sim_test_case.gd"
-## M2.5.4.4 test-controller modes on the motorcycle (`MotorcycleControls.Mode`), the physical-actuator boundary, the fixed-step lifecycle and the
-## scene's interactive controls. The PID is a TEMPORARY test facility: these tests also pin what it must NOT do (no chassis force, torque,
-## impulse, velocity or pose, no stabilization, no change of limits or physical parameters).
+## M2.5.4.4 steering operating modes of the motorcycle (`MotorcycleControls.Mode`: Disabled, Manual, Steering angle), the physical-actuator
+## boundary, the fixed-step lifecycle and the scene's interactive controls (F3 panel). The facility is a TEMPORARY steering test: these tests
+## also pin what it must NOT do (no chassis or steering-body force or torque, no impulse, velocity or pose written, no target-lean or other
+## stabilization, no change of limits or physical parameters). Every mode acts only through the existing steering hinge motor.
 
 const MotorcycleBuilder = preload("res://Simulation/Motorcycle/motorcycle_builder.gd")
 const MotorcyclePrototype = preload("res://Simulation/Motorcycle/motorcycle_prototype.gd")
@@ -41,29 +42,69 @@ func clear_all(world) -> void:
 
 # ---------------------------------------------------------------- modes
 
-func test_default_mode_is_disabled_and_the_pids_are_idle() -> void:
+func test_default_mode_is_manual_and_the_three_modes_are_distinct() -> void:
 	var a = free_space()
 	var c = a.controls
-	check(c.mode == c.Mode.DISABLED and not c.pid.enabled and not c.lean_pid.enabled and not c.is_pid_active(), "a new machine is DISABLED with both PIDs off")
-	check(not c.set_mode(7) and not c.set_mode(-1) and not c.set_mode(3) and c.mode == c.Mode.DISABLED, "an unknown mode (the removed MANUAL index included beyond the enum) is refused, nothing changes")
-	check(not c.Mode.has("MANUAL") and c.Mode.size() == 3, "the Manual mode no longer exists: Disabled is the manual path")
+	check(c.mode == c.Mode.MANUAL and not c.pid.enabled and not c.is_pid_active(), "a new machine is in MANUAL with the PID off (the M2.5.2 steering behaviour)")
+	check(c.Mode.size() == 3 and c.Mode.has("DISABLED") and c.Mode.has("MANUAL") and c.Mode.has("STEERING_ANGLE"), "exactly three modes: DISABLED, MANUAL, STEERING_ANGLE")
+	check(c.Mode.DISABLED != c.Mode.MANUAL and c.Mode.MANUAL != c.Mode.STEERING_ANGLE and c.Mode.DISABLED != c.Mode.STEERING_ANGLE, "three distinct values")
+	for m in [c.Mode.DISABLED, c.Mode.MANUAL, c.Mode.STEERING_ANGLE, c.Mode.MANUAL]:
+		check(c.set_mode(m) and c.mode == m, "mode %d is selectable and reported as such" % m)
+	var before: int = c.mode
+	check(not c.set_mode(3) and not c.set_mode(7) and not c.set_mode(-1) and c.mode == before, "an unknown mode (including the index of the removed Target lean) is refused, nothing changes")
 
 
-func test_disabled_produces_no_pid_command_and_keeps_the_manual_path() -> void:
-	for mode in [0]:  # DISABLED
-		var a = free_space()
-		var twin = free_space()
-		a.controls.set_mode(mode)
-		a.controls.pid.setpoint = 0.3
-		for k in 60:
-			var s: float = 0.0 if k < 20 else (0.5 if k < 40 else -1.0)
-			a.controls.set_inputs(0.4, 0.2, s)
-			twin.controls.set_inputs(0.4, 0.2, s)
-			a.world.step()
-			twin.world.step()
-		check(a.controls.pid.update_count == 0 and a.controls.pid_step_count == 0 and a.controls.pid.output == 0.0, "mode %d: the PID never updated" % mode)
-		check(fingerprint(a.world) == fingerprint(twin.world), "mode %d: 60 steps of manual throttle / brake / steering are bit-identical to a machine that never had the facility selected" % mode)
-		check(a.steering_joint.motor_enabled == twin.steering_joint.motor_enabled and a.steering_joint.motor_target_speed == twin.steering_joint.motor_target_speed, "mode %d: same motor command as the twin" % mode)
+func test_disabled_issues_no_steering_command_and_manual_drives_the_hinge_motor() -> void:
+	var a = free_space()
+	var c = a.controls
+	var j = a.steering_joint
+	var rate: float = c.spec.max_steering_rate
+	# MANUAL: the keys' input is the hinge motor command (the M2.5.2 path).
+	c.set_mode(c.Mode.MANUAL)
+	c.set_inputs(0.0, 0.0, 0.5)
+	c.apply_forces(DT, a.world.config)
+	check(j.motor_enabled and absf(j.motor_target_speed - 0.5 * rate) < 1.0e-12 and j.motor_max_torque == c.spec.max_steering_torque, "MANUAL: steering 0.5 commands target rate 0.5 * max rate with the unchanged torque cap")
+	c.set_inputs(0.0, 0.0, -1.0)
+	c.apply_forces(DT, a.world.config)
+	check(j.motor_enabled and absf(j.motor_target_speed + rate) < 1.0e-12, "MANUAL: steering -1 commands -max rate")
+	c.set_inputs(0.0, 0.0, 0.0)
+	c.apply_forces(DT, a.world.config)
+	check(not j.motor_enabled and j.motor_target_speed == 0.0 and j.motor_max_torque == 0.0, "MANUAL: neutral input releases the motor (no zero-target servo)")
+	check(c.pid.update_count == 0 and c.pid_step_count == 0 and not c.pid.enabled, "MANUAL: the PID is idle")
+	# DISABLED: the same inputs command nothing, a motor command that was active is released, and the PID is idle.
+	c.set_inputs(0.0, 0.0, 1.0)
+	c.set_mode(c.Mode.MANUAL)
+	c.apply_forces(DT, a.world.config)
+	check(j.motor_enabled, "a manual command is active before disabling")
+	check(c.set_mode(c.Mode.DISABLED), "DISABLED selected")
+	check(not j.motor_enabled and j.motor_target_speed == 0.0 and j.motor_max_torque == 0.0, "selecting DISABLED releases the motor at once")
+	for s in [0.0, 0.5, 1.0, -1.0]:
+		c.set_inputs(0.0, 0.0, s)
+		c.apply_forces(DT, a.world.config)
+		check(not j.motor_enabled and j.motor_target_speed == 0.0 and j.motor_max_torque == 0.0, "DISABLED: steering input %s issues no steering command (motor released)" % s)
+	check(c.pid.update_count == 0 and c.pid_step_count == 0 and c.pid.output == 0.0 and not c.pid.enabled, "DISABLED: the PID never updates")
+
+
+func test_disabled_and_manual_differ_in_physical_behaviour_and_manual_equals_the_default() -> void:
+	var dis = free_space()
+	var man = free_space()
+	var base = free_space()  # never had a mode selected: the default must be the manual path
+	dis.controls.set_mode(dis.controls.Mode.DISABLED)
+	man.controls.set_mode(man.controls.Mode.MANUAL)
+	for k in 60:
+		var s: float = 0.0 if k < 20 else (0.5 if k < 40 else -1.0)
+		for m in [dis, man, base]:
+			m.controls.set_inputs(0.4, 0.2, s)
+			m.world.step()
+	check(fingerprint(man.world) == fingerprint(base.world), "MANUAL is bit-identical to the default machine over 60 steps of throttle, brake and steering")
+	check(fingerprint(dis.world) != fingerprint(man.world), "DISABLED differs physically from MANUAL for the same steering input (the hinge is free, not driven)")
+	check(absf(dis.steering_joint.angle()) < absf(man.steering_joint.angle()), "the driven hinge moved farther than the free one (%s vs %s rad)" % [man.steering_joint.angle(), dis.steering_joint.angle()])
+	# Throttle and brake are not steering: DISABLED does not remove them.
+	var th = free_space()
+	th.controls.set_mode(th.controls.Mode.DISABLED)
+	th.controls.set_inputs(1.0, 0.0, 0.0)
+	th.controls.apply_forces(DT, th.world.config)
+	check(th.controls.last_drive_torque == th.controls.spec.max_drive_torque, "DISABLED leaves the throttle path alone (only steering is switched off)")
 
 
 func test_pid_mode_commands_only_the_steering_hinge_motor() -> void:
@@ -120,7 +161,7 @@ func test_switching_modes_clears_state_and_releases_the_motor() -> void:
 	for k in 30:
 		a.world.step()
 	check(a.controls.pid.integral > 0.0 and a.controls.pid.update_count == 30 and a.steering_joint.motor_enabled, "state accumulated, motor commanded")
-	for target in [a.controls.Mode.TARGET_LEAN, a.controls.Mode.DISABLED]:
+	for target in [a.controls.Mode.MANUAL, a.controls.Mode.DISABLED]:
 		pid_on(a, 0.3, 8.0, 4.0, 0.2) if a.controls.mode != a.controls.Mode.STEERING_ANGLE else null
 		for k in 10:
 			a.world.step()
@@ -137,11 +178,11 @@ func test_switching_modes_clears_state_and_releases_the_motor() -> void:
 	check(absf(a.controls.pid.integral - (0.0 - angle_at_step_start) * DT) < 1.0e-9, "the integral holds exactly one step (measured at the start of the step), not the old run's")
 
 
-func test_returning_to_disabled_restores_manual_authority() -> void:
+func test_returning_to_manual_restores_manual_authority() -> void:
 	var a = free_space()
 	pid_on(a, 0.2)
 	a.world.step()
-	a.controls.set_mode(a.controls.Mode.DISABLED)
+	a.controls.set_mode(a.controls.Mode.MANUAL)
 	a.controls.set_inputs(0.0, 0.0, 0.5)
 	a.world.step()
 	var j = a.steering_joint
@@ -150,6 +191,56 @@ func test_returning_to_disabled_restores_manual_authority() -> void:
 	a.world.step()
 	check(not j.motor_enabled and j.motor_max_torque == 0.0, "neutral manual input releases the motor (M2.5.4.1 semantics unchanged)")
 	check(a.controls.pid.update_count == 0, "no PID update in manual mode")
+
+
+func test_every_mode_transition_leaves_no_stale_motor_command_and_no_pid_state() -> void:
+	var modes: Array = [0, 1, 2]  # DISABLED, MANUAL, STEERING_ANGLE
+	for from_mode in modes:
+		for to_mode in modes:
+			var a = free_space()
+			var c = a.controls
+			c.set_pid_gains(8.0, 3.0, 0.2)
+			c.set_pid_setpoint(0.3)
+			c.set_mode(from_mode)
+			c.set_inputs(0.0, 0.0, 1.0)
+			for k in 12:
+				a.world.step()
+			c.set_mode(to_mode)
+			var j = a.steering_joint
+			var label: String = "%d -> %d" % [from_mode, to_mode]
+			if from_mode != to_mode:
+				check(not j.motor_enabled and j.motor_target_speed == 0.0 and j.motor_max_torque == 0.0, "%s: the motor is released at the transition (no held command)" % label)
+				check(c.pid.integral == 0.0 and c.pid.update_count == 0 and not c.pid.has_previous_measurement(), "%s: the PID state is cleared" % label)
+			check(c.pid.enabled == (to_mode == 2) and c.is_pid_active() == (to_mode == 2), "%s: the PID is enabled only in STEERING_ANGLE" % label)
+			a.world.step()
+			var expect_motor: bool = to_mode == 2 or to_mode == 1  # manual input 1.0 is still set
+			check(j.motor_enabled == expect_motor, "%s: one step later the motor state belongs to the new mode only (enabled %s)" % [label, j.motor_enabled])
+			if to_mode == 1:
+				check(absf(j.motor_target_speed - c.spec.max_steering_rate) < 1.0e-12, "%s: manual target rate" % label)
+			if to_mode == 2:
+				check(c.pid.update_count >= 1 and absf(j.motor_target_speed - c.pid.output) < 1.0e-12, "%s: the motor target is the PID output" % label)
+				if from_mode != to_mode:
+					check(c.pid.update_count == 1, "%s: exactly one update since entering the mode" % label)
+
+
+func test_pid_reset_releases_the_motor_and_the_next_step_commands_from_a_clean_state() -> void:
+	var a = free_space()
+	pid_on(a, 0.3, 8.0, 4.0, 0.2)
+	for k in 20:
+		a.world.step()
+	var c = a.controls
+	check(c.pid.integral != 0.0 and a.steering_joint.motor_enabled, "state accumulated and the motor commanded")
+	c.reset_pid()
+	check(c.mode == c.Mode.STEERING_ANGLE and c.pid.enabled and c.pid.integral == 0.0 and c.pid.update_count == 0, "reset clears the state, the mode and the gains stay")
+	check(not a.steering_joint.motor_enabled and a.steering_joint.motor_target_speed == 0.0 and a.steering_joint.motor_max_torque == 0.0, "reset leaves no stale motor command")
+	a.world.step()
+	check(a.steering_joint.motor_enabled and c.pid.update_count == 1 and c.pid.d_term == 0.0, "the next step commands again, from a clean state (no derivative kick)")
+	# In the other modes the reset does not touch a manual command.
+	c.set_mode(c.Mode.MANUAL)
+	c.set_inputs(0.0, 0.0, 1.0)
+	a.world.step()
+	c.reset_pid()
+	check(a.steering_joint.motor_enabled, "reset_pid() in MANUAL does not release the manual command")
 
 
 func test_toggle_to_disabled_never_leaves_a_motor_holding_a_target() -> void:
@@ -231,6 +322,120 @@ func test_pid_closed_loop_adds_no_external_momentum_and_no_chassis_motion_beyond
 	# The motor is an internal pair: total linear momentum stays at the float32 noise floor (measured 1.5e-6 kg m/s at rest for this machine).
 	check(p_max < 1.0e-3, "total linear momentum stays ~0 (%s kg m/s): an external chassis force would add momentum" % p_max)
 	check(absf(a.steering_joint.angle() - 0.3) < 5.0e-3, "and the loop did work (angle %s)" % a.steering_joint.angle())
+
+
+func test_no_mode_actuates_a_body_directly() -> void:
+	# Behavioural: in every mode, with the steering input at full deflection and throttle / brake at zero, the provider writes NO force or torque
+	# on ANY body (the steering motor is a solver row, not an accumulator) and no pose or velocity. Manual throttle / brake are separate paths
+	# and act only on the wheels and their carriers, never on the chassis or the steering body (checked in the last block).
+	for mode in [0, 1, 2]:
+		for steer in [1.0, -1.0, 0.0]:
+			var a = free_space()
+			var c = a.controls
+			c.set_pid_setpoint(0.25)
+			c.set_mode(mode)
+			c.set_inputs(0.0, 0.0, steer)
+			for k in 20:
+				clear_all(a.world)
+				var before: PackedByteArray = fingerprint(a.world)
+				c.apply_forces(DT, a.world.config)
+				check(fingerprint(a.world) == before, "mode %d steer %s step %d: no pose or velocity written" % [mode, steer, k])
+				for body in a.world.bodies:
+					if body.force_accumulator != Vector3.ZERO or body.torque_accumulator != Vector3.ZERO:
+						check(false, "mode %d steer %s: %s got force %s / torque %s" % [mode, steer, body.body_name, body.force_accumulator, body.torque_accumulator])
+						return
+				clear_all(a.world)
+				a.world.step()
+	var a = free_space()
+	a.controls.set_inputs(1.0, 1.0, 1.0)
+	a.world.step()  # spin the wheels a little so the brake has something to oppose
+	clear_all(a.world)
+	a.controls.set_inputs(1.0, 1.0, 1.0)
+	a.controls.apply_forces(DT, a.world.config)
+	check(a.chassis.force_accumulator == Vector3.ZERO and a.chassis.torque_accumulator == Vector3.ZERO and a.steering.force_accumulator == Vector3.ZERO and a.steering.torque_accumulator == Vector3.ZERO,
+		"manual throttle and brake never load the chassis or the steering body")
+	check(true, "all modes checked")
+
+
+func test_the_controller_source_has_no_direct_body_actuation() -> void:
+	# Structural: the force-provider source contains no force / torque / impulse call on the chassis or the steering body, no force or impulse
+	# call at all, and no write of a pose or velocity. (Drive and brake use apply_torque on the WHEELS and their carriers only.)
+	var src: String = FileAccess.get_file_as_string("res://Simulation/Motorcycle/motorcycle_controls.gd")
+	check(src != "", "the controls source could be read")
+	var code: PackedStringArray = PackedStringArray()
+	for line in src.split("\n"):
+		var l: String = line
+		var hash_at: int = l.find("#")
+		if l.strip_edges().begins_with("##"):
+			continue
+		if hash_at >= 0:
+			l = l.substr(0, hash_at)
+		code.append(l)
+	var body: String = "\n".join(code)
+	for body_name in ["chassis", "steering_body"]:
+		for call in ["apply_torque", "apply_force", "apply_force_at_point", "apply_impulse", "apply_torque_impulse"]:
+			check(body.find("%s.%s(" % [body_name, call]) < 0, "no %s.%s(...)" % [body_name, call])
+	check(RegEx.create_from_string("\\.apply_(force|force_at_point|impulse|angular_impulse|impulse_at_point)\\(").search(body) == null, "no force or impulse application of any kind (apply_forces() is the provider's own entry point, not a body call)")
+	var writes: RegEx = RegEx.create_from_string("\\.(linear_velocity|angular_velocity|orientation|position|force_accumulator|torque_accumulator)\\s*(=|\\+=|-=)[^=]")
+	check(writes.search(body) == null, "no pose, velocity or accumulator written by the controller")
+	var torque_targets: PackedStringArray = PackedStringArray()
+	for m in RegEx.create_from_string("(\\w+)\\.apply_torque\\(").search_all(body):
+		torque_targets.append(m.get_string(1))
+	torque_targets.sort()
+	check(torque_targets == PackedStringArray(["carrier", "rear_wheel", "swingarm", "wheel"]), "apply_torque is only called on the drive / brake wheels and carriers (%s)" % [torque_targets])
+	check(body.find("motor_target_speed") >= 0 and body.find("motor_max_torque") >= 0, "the steering actuator is the hinge motor")
+
+
+func test_no_chassis_lean_feedback_and_releasing_steering_does_not_balance() -> void:
+	# A rolled chassis must produce the SAME command as an upright one (there is no lean measurement), in every mode.
+	for mode in [0, 1, 2]:
+		var results: Array = []
+		for roll in [0.0, 0.3, -0.3]:
+			var a = free_space()
+			var q: Quaternion = Quaternion(Vector3.BACK, roll)  # roll the WHOLE machine rigidly: the hinge angle (relative pose) is unchanged
+			for body in a.world.bodies:
+				body.position = q * body.position
+				body.orientation = q * body.orientation
+			a.controls.set_mode(mode)
+			a.controls.set_inputs(0.0, 0.0, 0.0)
+			clear_all(a.world)
+			a.controls.apply_forces(DT, a.world.config)
+			var j = a.steering_joint
+			var forces: Array = []
+			for body in a.world.bodies:
+				forces.append([body.force_accumulator, body.torque_accumulator])
+			results.append([j.motor_enabled, j.motor_target_speed, j.motor_max_torque, forces])
+		for k in [1, 2]:
+			check(results[k][0] == results[0][0] and results[k][2] == results[0][2] and absf(results[k][1] - results[0][1]) < 1.0e-5, "mode %d: the motor command is the same for roll 0 and roll index %d (rigid roll: the hinge angle is unchanged)" % [mode, k])
+			check(var_to_bytes(results[k][3]) == var_to_bytes(results[0][3]), "mode %d: every body load (all zero) is the same for roll 0 and roll index %d" % [mode, k])
+	# Releasing the steering input (Manual): the motor is released, nothing steers back toward upright, and the machine falls as the physics dictates.
+	var world = SimWorld.new()
+	var a = MotorcycleBuilder.build(MotorcyclePrototype.config_with_patches(), world)
+	check(a.controls.mode == a.controls.Mode.MANUAL, "Manual (default)")
+	var tilt: float = 0.0
+	var max_target: float = 0.0
+	for k in 600:
+		a.controls.set_inputs(0.0, 0.0, 1.0 if k < 30 else 0.0)  # a brief steering input, then released
+		world.step()
+		var up: Vector3 = a.chassis.orientation * Vector3.UP
+		tilt = maxf(tilt, acos(clampf(up.y, -1.0, 1.0)))
+		if k >= 30:
+			max_target = maxf(max_target, absf(a.steering_joint.motor_target_speed))
+			if a.steering_joint.motor_enabled or a.controls.pid_step_count != 0:
+				check(false, "step %d: something commanded the steering after the input was released" % k)
+				break
+	check(tilt > 1.2, "after the input is released the chassis falls over (max tilt %s rad > 1.2): no upright-balancing controller exists" % tilt)
+	check(max_target == 0.0 and a.controls.pid_step_count == 0 and a.controls.pid.update_count == 0, "no motor target and no PID update after the release")
+	# Disabled: the same fall, with no steering command at all.
+	var world2 = SimWorld.new()
+	var b = MotorcycleBuilder.build(MotorcyclePrototype.config_with_patches(), world2)
+	b.controls.set_mode(b.controls.Mode.DISABLED)
+	var tilt2: float = 0.0
+	for k in 600:
+		world2.step()
+		var up2: Vector3 = b.chassis.orientation * Vector3.UP
+		tilt2 = maxf(tilt2, acos(clampf(up2.y, -1.0, 1.0)))
+	check(tilt2 > 1.2 and not b.steering_joint.motor_enabled, "Disabled: the machine falls too and the motor stays released (max tilt %s)" % tilt2)
 
 
 func test_pid_does_not_change_physical_parameters_limits_or_tyre_state() -> void:
@@ -392,7 +597,7 @@ func test_f3_opens_and_closes_the_panel_and_the_old_keys_are_gone() -> void:
 	# The former keyboard tuning keys do nothing any more.
 	for k in [KEY_F4, KEY_F5, KEY_F6, KEY_EQUAL, KEY_MINUS, KEY_KP_ADD, KEY_KP_SUBTRACT]:
 		key(scene, k)
-	check(c.mode == c.Mode.DISABLED and c.pid.kp == 8.0 and c.pid.setpoint == 0.0 and not scene.pid_panel.is_open(), "F4/F5/F6/= / - no longer change mode, gains or setpoint")
+	check(c.mode == c.Mode.MANUAL and c.pid.kp == 8.0 and c.pid.setpoint == 0.0 and not scene.pid_panel.is_open(), "F4/F5/F6/= / - no longer change mode, gains or setpoint")
 	check(not ("PID mode" in scene._label.text) and not ("PID test controller" in scene._diag_label.text), "no PID text in the help line or the telemetry")
 	free_scene(scene)
 
@@ -402,14 +607,15 @@ func test_panel_widgets_drive_the_controller_through_its_validated_api() -> void
 	var panel = scene.pid_panel
 	var c = scene.assembly.controls
 	key(scene, KEY_F3)
-	check(panel.mode_option.item_count == 3 and panel.mode_option.selected == c.Mode.DISABLED, "three modes listed (Disabled, Steering angle, Target lean), Disabled selected")
-	for w in [panel.setpoint_slider, panel.kp_slider, panel.ki_slider, panel.kd_slider, panel.lean_max_slider, panel.lean_rate_slider, panel.torque_slider]:
+	check(panel.mode_option.item_count == 3 and panel.mode_option.selected == c.Mode.MANUAL, "three modes listed (Disabled, Manual, Steering angle), Manual selected")
+	for w in [panel.setpoint_slider, panel.kp_slider, panel.ki_slider, panel.kd_slider]:
 		check(w is HSlider, "every parameter widget is a slider")
 	check(not (panel.get("setpoint_spin") is SpinBox) and not (panel.get("kp_spin") is SpinBox), "no number / text field is left")
-	panel.mode_option.select(1)
-	panel._on_mode_selected(1)
+	check(not panel._rows[panel.setpoint_slider].visible and not panel._rows[panel.kp_slider].visible, "the PID rows are hidden while Manual is selected")
+	panel.mode_option.select(2)
+	panel._on_mode_selected(2)
 	check(c.mode == c.Mode.STEERING_ANGLE and c.pid.enabled, "choosing the angle mode in the panel selects it")
-	check(panel._rows[panel.setpoint_slider].visible and not panel._rows[panel.lean_max_slider].visible and not panel._rows[panel.torque_slider].visible, "angle mode shows the setpoint and hides the lean rows")
+	check(panel._rows[panel.setpoint_slider].visible and panel._rows[panel.kp_slider].visible and panel._rows[panel.ki_slider].visible and panel._rows[panel.kd_slider].visible, "angle mode shows the setpoint and the gains")
 	# Sliders do not emit value_changed outside the scene tree, so the handlers are invoked as the signal would.
 	panel.setpoint_slider.value = 10.0  # on the slider's 0.5 deg grid
 	panel.kp_slider.value = 5.0
@@ -431,43 +637,91 @@ func test_panel_widgets_drive_the_controller_through_its_validated_api() -> void
 	check(c.pid.update_count == 0 and c.pid.integral == 0.0 and c.mode == c.Mode.STEERING_ANGLE and c.pid.kp == 5.0, "the reset button clears the state only")
 	panel.mode_option.select(0)
 	panel._on_mode_selected(0)
-	check(c.mode == c.Mode.DISABLED and not scene.assembly.steering_joint.motor_enabled and "MANUAL" in panel.authority_label.text, "Disabled releases the motor and the panel says steering is manual")
+	check(c.mode == c.Mode.DISABLED and not scene.assembly.steering_joint.motor_enabled and "DISABLED" in panel.authority_label.text, "Disabled releases the motor and the panel says steering is disabled")
 	free_scene(scene)
 
 
-func test_panel_lean_sliders_reach_the_lean_controller_and_modes_keep_their_own_gains() -> void:
+func test_panel_mode_selection_updates_the_controller_and_the_status_reflects_mode_and_actuator() -> void:
+	var scene = make_scene()
+	var panel = scene.pid_panel
+	var c = scene.assembly.controls
+	var j = scene.assembly.steering_joint
+	key(scene, KEY_F3)
+	check(panel.MODE_NAMES == ["Disabled", "Manual", "Steering angle (PID)"], "the option names are Disabled, Manual, Steering angle (PID), in Mode order")
+	for k in 3:
+		check(panel.mode_option.get_item_text(k) == panel.MODE_NAMES[k], "item %d reads %s" % [k, panel.MODE_NAMES[k]])
+	# Disabled.
+	panel.mode_option.select(0)
+	panel._on_mode_selected(0)
+	c.set_inputs(0.0, 0.0, 1.0)
+	for k in 3:
+		scene.world.step()
+	panel.refresh()
+	check(c.mode == c.Mode.DISABLED and "DISABLED" in panel.authority_label.text and "RELEASED" in panel.readout_label.text and not j.motor_enabled, "Disabled: the controller, the authority text and the actuator readout agree (motor released)")
+	# Manual with a steering input.
+	panel.mode_option.select(1)
+	panel._on_mode_selected(1)
+	c.set_inputs(0.0, 0.0, 1.0)  # the scene's keyboard would overwrite the inputs every rendered frame: step the world directly
+	for k in 3:
+		scene.world.step()
+	panel.refresh()
+	check(c.mode == c.Mode.MANUAL and "MANUAL" in panel.authority_label.text and "ENABLED" in panel.readout_label.text and j.motor_enabled, "Manual with steering 1: the motor is commanded and the panel says so")
+	c.set_inputs(0.0, 0.0, 0.0)
+	for k in 3:
+		scene.world.step()
+	panel.refresh()
+	check("RELEASED" in panel.readout_label.text and not j.motor_enabled, "Manual with neutral input: released")
+	# Steering angle.
+	panel.mode_option.select(2)
+	panel._on_mode_selected(2)
+	check(c.mode == c.Mode.STEERING_ANGLE and c.pid.enabled and not j.motor_enabled, "selecting the angle mode enables the PID and starts without a held command")
+	for k in 3:
+		scene.world.step()
+	panel.refresh()
+	check("PID-CONTROLLED" in panel.authority_label.text and "ENABLED" in panel.readout_label.text and "Setpoint" in panel.readout_label.text and j.motor_enabled, "Steering angle: PID readouts and the commanded motor")
+	# Gains reach the controller in this mode; the target-lean controls do not exist.
+	panel.kp_slider.value = 6.0
+	panel.ki_slider.value = 0.5
+	panel.kd_slider.value = 0.1
+	panel._on_gain_changed(0.0)
+	check(c.pid.kp == 6.0 and c.pid.ki == 0.5 and c.pid.kd == 0.1, "the PID sliders reach the steering-angle controller")
+	free_scene(scene)
+
+
+func test_no_target_lean_controls_labels_or_state_remain() -> void:
 	var scene = make_scene()
 	var panel = scene.pid_panel
 	var c = scene.assembly.controls
 	key(scene, KEY_F3)
-	c.set_pid_gains(7.0, 3.0, 0.4)  # angle gains
-	panel.mode_option.select(2)
-	panel._on_mode_selected(2)
-	check(c.mode == c.Mode.TARGET_LEAN and c.lean_pid.enabled and not c.pid.enabled, "choosing Target lean selects it")
-	check(panel._rows[panel.lean_max_slider].visible and panel._rows[panel.lean_rate_slider].visible and panel._rows[panel.torque_slider].visible and not panel._rows[panel.setpoint_slider].visible, "lean mode shows max lean, lean rate and torque limit, not the angle setpoint")
-	check(panel.kp_slider.value == 120.0 and panel.ki_slider.value == 40.0 and panel.kd_slider.value == 15.0, "the gain sliders mirror the lean gains (%s %s %s)" % [panel.kp_slider.value, panel.ki_slider.value, panel.kd_slider.value])
-	check(c.pid.kp == 7.0 and c.pid.ki == 3.0 and c.pid.kd == 0.4, "switching modes did not touch the angle gains (slider range changes emit nothing)")
-	panel.lean_max_slider.value = 25.0
-	panel.lean_rate_slider.value = 90.0
-	panel.torque_slider.value = 20.0
-	panel.kp_slider.value = 150.0
-	panel.ki_slider.value = 10.0
-	panel.kd_slider.value = 12.0
-	panel._on_lean_max_changed(panel.lean_max_slider.value)
-	panel._on_lean_rate_changed(panel.lean_rate_slider.value)
-	panel._on_torque_limit_changed(panel.torque_slider.value)
-	panel._on_gain_changed(0.0)
-	check(absf(c.lean_max_angle - deg_to_rad(25.0)) < 1.0e-9 and absf(c.lean_rate - deg_to_rad(90.0)) < 1.0e-9 and c.lean_torque_limit == 20.0, "max lean, lean rate and torque limit reach the controller")
-	check(c.lean_pid.kp == 150.0 and c.lean_pid.ki == 10.0 and c.lean_pid.kd == 12.0 and c.lean_pid.output_max == 20.0 and c.lean_pid.output_min == -20.0, "the gains reach the LEAN pid and the limit its output bounds")
-	check(c.pid.kp == 7.0 and c.pid.ki == 3.0 and c.pid.kd == 0.4, "and not the angle pid")
-	check(not c.set_lean_torque_limit(c.spec.max_steering_torque + 1.0) and not c.set_lean_max_angle(0.0) and not c.set_lean_max_angle(NAN) and not c.set_lean_rate(-1.0) and c.lean_torque_limit == 20.0, "invalid lean parameters are refused, nothing changes")
-	for k in 5:
-		scene._process(0.05)
-	check("Target lean" in panel.readout_label.text and "TARGET LEAN" in panel.authority_label.text, "the lean readout and the authority text are shown")
-	panel.mode_option.select(1)
-	panel._on_mode_selected(1)
-	check(panel.kp_slider.value == 7.0 and panel.ki_slider.value == 3.0 and absf(panel.kd_slider.value - 0.4) < 1.0e-9 and c.lean_pid.kp == 150.0, "going back to the angle mode shows the angle gains and keeps the lean ones")
+	for name in ["lean_max_slider", "lean_rate_slider", "torque_slider", "lean_pid", "lean_target"]:
+		check(panel.get(name) == null and c.get(name) == null, "no %s on the panel or the controller" % name)
+	for method in ["set_lean_max_angle", "set_lean_rate", "set_lean_torque_limit", "lean_angle_of", "is_lean_active", "active_pid", "_apply_target_lean"]:
+		check(not c.has_method(method), "no %s() on the controller" % method)
+	check(not ("TARGET_LEAN" in c.Mode) and c.get("last_steering_torque") == null, "no TARGET_LEAN mode and no hinge-torque diagnostic")
+	var texts: PackedStringArray = PackedStringArray()
+	collect_text(panel.panel, texts)
+	for m in [0, 1, 2]:
+		panel.mode_option.select(m)
+		panel._on_mode_selected(m)
+		scene._process(0.02)
+		texts.append(panel.authority_label.text)
+		texts.append(panel.readout_label.text)
+	texts.append(scene._label.text)
+	texts.append(scene._diag_label.text)
+	var wording: RegEx = RegEx.create_from_string("(?i)\\blean|countersteer|target lean")  # word start: "clean" is fine
+	for t in texts:
+		check(wording.search(t) == null, "no target-lean wording in: %s" % t.substr(0, 40).replace("\n", " "))
 	free_scene(scene)
+
+
+func collect_text(node: Node, out: PackedStringArray) -> void:
+	if node is Label or node is Button:
+		out.append(node.text)
+	if node is OptionButton:
+		for k in node.item_count:
+			out.append(node.get_item_text(k))
+	for child in node.get_children():
+		collect_text(child, out)
 
 
 func test_panel_shows_saturation_and_invalid_input() -> void:
@@ -537,146 +791,4 @@ func test_panel_actions_do_not_touch_the_simulation_and_f3_collides_with_nothing
 	check(fingerprint(scene.world) == before and scene.world.step_count == steps, "opening, editing, resetting and closing the panel change no body state and make no step")
 	var used: Array = [KEY_W, KEY_UP, KEY_S, KEY_DOWN, KEY_A, KEY_LEFT, KEY_D, KEY_RIGHT, KEY_SPACE, KEY_N, KEY_R, KEY_L, KEY_C, KEY_J, KEY_G, KEY_P, KEY_F1, KEY_F2, KEY_F9, KEY_F10, KEY_HOME]
 	check(not (KEY_F3 in used), "F3 was unassigned")
-	free_scene(scene)
-
-
-# ---------------------------------------------------------------- target lean mode 
-
-func test_lean_angle_is_roll_about_the_heading_with_left_positive() -> void:
-	var a = free_space()
-	var c = a.controls
-	var body = a.chassis
-	var original: Quaternion = body.orientation
-	body.orientation = Quaternion.IDENTITY
-	check_near(c.lean_angle_of(body), 0.0, 1.0e-9, "upright = 0")
-	body.orientation = Quaternion(Vector3.BACK, 0.3)  # +Z is backwards; the machine's up tilts toward -X = LEFT
-	check_near(c.lean_angle_of(body), 0.3, 1.0e-6, "tilting the top to the left is +0.3")
-	body.orientation = Quaternion(Vector3.BACK, -0.2)
-	check_near(c.lean_angle_of(body), -0.2, 1.0e-6, "tilting to the right is negative")
-	body.orientation = Quaternion(Vector3.UP, 1.1) * Quaternion(Vector3.BACK, 0.3)  # a different heading
-	check_near(c.lean_angle_of(body), 0.3, 1.0e-6, "heading does not change the lean")
-	body.orientation = Quaternion(Vector3.RIGHT, 0.25) * Quaternion(Vector3.BACK, 0.3)  # some pitch (rotation about the lateral axis, applied last)
-	check(absf(c.lean_angle_of(body) - 0.3) < 0.08, "a pitch of 0.25 rad moves the lean by less than 0.08 rad (%s)" % c.lean_angle_of(body))
-	body.orientation = original
-
-
-func test_lean_mode_applies_only_a_torque_pair_on_the_hinge_with_the_countersteer_sign() -> void:
-	var a = free_space()
-	var c = a.controls
-	c.set_mode(c.Mode.TARGET_LEAN)
-	c.set_inputs(0.0, 0.0, 1.0)  # A: lean LEFT
-	var axis: Vector3 = a.chassis.orientation * a.steering_joint.local_axis_a
-	var saw_countersteer: bool = false
-	for k in 30:
-		clear_all(a.world)
-		var before: PackedByteArray = fingerprint(a.world)
-		c.apply_forces(DT, a.world.config)
-		check(fingerprint(a.world) == before, "step %d: nothing written to a pose or velocity" % k)
-		var net: Vector3 = Vector3.ZERO
-		for body in a.world.bodies:
-			check(body.force_accumulator == Vector3.ZERO, "step %d: no force on %s" % [k, body.body_name])
-			net += body.torque_accumulator
-			if body != a.chassis and body != a.steering and body.torque_accumulator != Vector3.ZERO:
-				check(false, "step %d: %s got a torque" % [k, body.body_name])
-		check(net.length() < 2.0e-5 * maxf(1.0, absf(c.last_steering_torque)), "step %d: the torques form an internal pair (net %s)" % [k, net])
-		check(not a.steering_joint.motor_enabled, "step %d: the velocity motor stays off" % k)
-		var on_steering: float = a.steering.torque_accumulator.dot(axis)
-		check_near(on_steering, c.last_steering_torque, 2.0e-5 * maxf(1.0, absf(c.last_steering_torque)), "the torque on the steering assembly equals the commanded hinge torque")
-		check_near(a.chassis.torque_accumulator.dot(axis), -c.last_steering_torque, 2.0e-5 * maxf(1.0, absf(c.last_steering_torque)), "the chassis gets exactly the reaction")
-		if c.last_steering_torque < -0.01:
-			saw_countersteer = true
-		clear_all(a.world)
-		a.world.step()
-	check(saw_countersteer, "asking for LEFT lean first pushes the hinge torque to the RIGHT (countersteer)")
-	check(c.lean_target > 0.0 and c.lean_target <= c.lean_max_angle, "the target moves toward +max lean with the rate limit (%s)" % c.lean_target)
-	# Leaning further left than the target steers INTO the lean.
-	var b = free_space()
-	b.chassis.orientation = Quaternion(Vector3.BACK, 0.2)
-	b.controls.set_mode(b.controls.Mode.TARGET_LEAN)
-	clear_all(b.world)
-	b.controls.apply_forces(DT, b.world.config)
-	check(b.controls.last_steering_torque > 0.0, "leaning 0.2 rad left with target 0 produces a LEFT steering torque (%s)" % b.controls.last_steering_torque)
-
-
-func test_lean_target_is_rate_limited_and_released_keys_return_to_zero() -> void:
-	var a = free_space()
-	var c = a.controls
-	c.set_lean_rate(0.5)
-	c.set_mode(c.Mode.TARGET_LEAN)
-	c.set_inputs(0.0, 0.0, 1.0)
-	for k in 60:
-		clear_all(a.world)
-		c.apply_forces(DT, a.world.config)
-	check_near(c.lean_target, 0.5 * 60.0 * DT, 1.0e-9, "after 0.5 s the target moved exactly rate * time")
-	c.set_inputs(0.0, 0.0, 0.0)
-	for k in 600:
-		clear_all(a.world)
-		c.apply_forces(DT, a.world.config)
-	check(c.lean_target == 0.0, "released keys bring the target back to exactly 0")
-
-
-func test_lean_mode_invalid_input_applies_no_torque_and_abort_restores_the_slew() -> void:
-	var a = free_space()
-	var c = a.controls
-	c.set_mode(c.Mode.TARGET_LEAN)
-	c.set_inputs(0.0, 0.0, 1.0)
-	for k in 5:
-		a.world.step()
-	var target_before: float = c.lean_target
-	var updates: int = c.lean_pid.update_count
-	a.chassis.linear_velocity = Vector3(NAN, 0.0, 0.0)
-	a.world.step()  # numerical fault: the step is aborted and the providers told
-	check(c.lean_target == target_before and c.lean_pid.update_count == updates, "an aborted step restores the target slew and the PID state")
-	a.chassis.linear_velocity = Vector3.ZERO
-	a.world.clear_numerical_fault()
-	c.lean_pid.kp = -1.0  # invalid configuration written directly
-	clear_all(a.world)
-	c.apply_forces(DT, a.world.config)
-	check(c.last_steering_torque == 0.0 and not c.lean_pid.valid_last and a.chassis.torque_accumulator == Vector3.ZERO, "an invalid PID update applies zero torque")
-
-
-func test_lean_mode_leaves_the_machine_free_to_fall_without_speed() -> void:
-	# No ground: only gravity and the hinge torque. The PID can only steer, so without the tyre forces nothing holds the chassis up.
-	var c0 = MotorcyclePrototype.config_with_collision()
-	c0.ground = null
-	c0.front_tire = null
-	c0.rear_tire = null
-	var world = SimWorld.new()
-	var a = MotorcycleBuilder.build(c0, world)
-	a.chassis.orientation = Quaternion(Vector3.BACK, 0.05) * a.chassis.orientation
-	a.controls.set_mode(a.controls.Mode.TARGET_LEAN)
-	for k in 240:
-		world.step()
-	check(absf(a.controls.lean_angle_of(a.chassis)) > 0.2 or a.chassis.position.y < -1.0, "no tyres and no ground: a small lean grows or the machine falls; the PID adds no balancing (lean %s)" % a.controls.lean_angle_of(a.chassis))
-
-
-func test_lean_mode_turns_a_rolling_motorcycle_by_countersteering_and_recovers() -> void:
-	var scene = make_scene()
-	var a = scene.assembly
-	var c = a.controls
-	var speed: float = 10.0
-	for b in scene.world.bodies:
-		b.linear_velocity = Vector3(0.0, 0.0, -speed)
-	for w in [a.front_wheel, a.rear_wheel]:
-		w.angular_velocity = w.orientation * Vector3(-speed / 0.3, 0.0, 0.0)
-	c.set_mode(c.Mode.TARGET_LEAN)
-	var first_torque_sign: float = 0.0
-	for k in 240:  # hold wings level for 2 s
-		c.set_inputs(0.0, 0.0, 0.0)
-		scene.world.step()
-	check(absf(c.lean_measured) < 0.05 and (a.chassis.orientation * Vector3.UP).y > 0.99, "rolling at 10 m/s with target 0 stays upright under the PID (lean %s)" % c.lean_measured)
-	var fwd0: Vector3 = a.chassis.orientation * Vector3.FORWARD
-	for k in 480:  # hold A for 4 s
-		c.set_inputs(0.0, 0.0, 1.0)
-		scene.world.step()
-		if first_torque_sign == 0.0 and absf(c.last_steering_torque) > 0.5:
-			first_torque_sign = signf(c.last_steering_torque)
-	check(first_torque_sign < 0.0, "the first significant steering torque after pressing A is to the RIGHT (countersteer)")
-	check(c.lean_measured > 0.15 and absf(c.lean_measured - c.lean_max_angle) < 0.15, "the machine leans LEFT near the target (lean %s, target %s)" % [c.lean_measured, c.lean_target])
-	var fwd1: Vector3 = a.chassis.orientation * Vector3.FORWARD
-	check(fwd0.cross(fwd1).y > 0.05, "and the heading turned LEFT (yaw component %s)" % fwd0.cross(fwd1).y)
-	for k in 480:  # release for 4 s
-		c.set_inputs(0.0, 0.0, 0.0)
-		scene.world.step()
-	check(absf(c.lean_measured) < 0.1 and (a.chassis.orientation * Vector3.UP).y > 0.97, "releasing the key brings it back to upright (lean %s)" % c.lean_measured)
 	free_scene(scene)
