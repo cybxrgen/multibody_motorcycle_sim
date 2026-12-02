@@ -27,7 +27,7 @@ extends Node3D
 ## expected behaviour, not a defect.
 ##
 ## Colors: chassis blue-grey, steering assembly orange, fork slider cyan, swingarm green, front wheel red, rear wheel yellow; wheels carry
-## a contrasting spoke bar and valve marker so their rotation is visible; the dark slab is the ground plane. Contact markers (spheres at
+## a contrasting spoke bar and valve marker so their rotation is visible; the large grid floor (minor 1 m / major 10 m lines, X axis reddish, Z axis bluish; visual only) lies on the ground plane y = 0. Contact markers (spheres at
 ## each wheel's lowest point, derived from the interpolated published pose): for a PATCHED wheel the finite-width lowest point
 ## (TireGeometry.lowest_point with the patch's configured geometry), GREEN only while the patch is in AGGREGATE PHYSICAL contact, ORANGE otherwise
 ## (geometric proximity alone is not contact); for a wheel without a patch the circular lowest point, GREEN = touching (|gap| < 0.1 mm or
@@ -38,7 +38,8 @@ extends Node3D
 ## Keys: W/Up throttle, S/Down brake, A/Left steer left, D/Right steer right, Space pause/resume, N single step (paused), R reset,
 ## L local axes, C COM markers, J anchors, F9 start / F10 stop the runtime performance recording (M2.5.4.2, JSON Lines under user://logs/; a
 ## status line is added to the label; observability only, no physics effect), G wireframe (off by default): the PHYSICAL collision boxes (the same MotorcycleCollisionBox objects that generate the
-## box-ground contacts) in white, plus the finite-width tyre surfaces (front green, rear violet; geometry only, no wheel box), P contact-patch samples (candidates dim, active bright; read-only), mouse drag orbit, wheel zoom.
+## box-ground contacts) in white, plus the finite-width tyre surfaces (front green, rear violet; geometry only, no wheel box), P contact-patch samples (candidates dim, active bright; read-only), F1 show/hide ALL diagnostics (the HUD panel with rendered FPS and frame time AND the detailed telemetry text; hidden by default, only the compact help line stays), F2 HUD compact/expanded (only while the diagnostics are shown),
+## mouse drag orbit, wheel zoom, Home reset the orbit-follow camera (M2.5.4.3; the camera follows the interpolated published chassis pose, presentation only).
 
 const TireGeometry = preload("res://Simulation/Motorcycle/tire_geometry.gd")
 const SimWorld = preload("res://Simulation/Core/sim_world.gd")
@@ -53,6 +54,9 @@ const GeometryWireframe = preload("res://Simulation/Debug/geometry_wireframe.gd"
 const TirePatchDebug = preload("res://Simulation/Debug/tire_patch_debug.gd")
 const RuntimeRecorder = preload("res://Simulation/Debug/runtime_recorder.gd")
 const TelemetryProbe = preload("res://Simulation/Debug/motorcycle_telemetry_probe.gd")
+const OrbitFollowCamera = preload("res://Simulation/Presentation/orbit_follow_camera.gd")
+const GridFloor = preload("res://Simulation/Presentation/grid_floor.gd")
+const DebugHud = preload("res://Simulation/Debug/debug_hud.gd")
 
 ## Keyboard state -> normalized control inputs (throttle, brake, steering). Pure function of the pressed keys so it can be tested; physics code
 ## never polls the keyboard. `is_down` is a Callable(int keycode) -> bool. Steering: +1 = steer LEFT (the positive steering-hinge angle).
@@ -78,12 +82,15 @@ var paused: bool = false
 var recorder: RuntimeRecorder = RuntimeRecorder.new()
 var telemetry: TelemetryProbe = TelemetryProbe.new()
 
-var _camera: Camera3D = Camera3D.new()
-var _yaw: float = 0.9
-var _pitch: float = -0.2
-var _distance: float = 3.6
-var _target: Vector3 = Vector3(0.0, 0.6, 0.0)
-var _label: Label = Label.new()
+## M2.5.4.3 presentation components (none of them touches the simulation): the orbit-follow camera (follows the interpolated published chassis
+## pose), the large visual grid floor (the physical ground is still the infinite plane y = 0 of the ground body) and the debug HUD (F1 / F2).
+var _camera: OrbitFollowCamera = OrbitFollowCamera.new()
+var grid_floor: GridFloor = GridFloor.new()
+var hud: DebugHud = DebugHud.new()
+var _label: Label = Label.new()  # compact help / status text, always visible
+var _diag_label: Label = Label.new()  # detailed telemetry text, shown with the HUD (F1)
+## Fixed steps executed by the N key since the last rendered frame (reported with the automatic ones in the HUD's steps/frame, then cleared).
+var _manual_steps: int = 0
 var _markers: Array = []
 
 
@@ -92,6 +99,7 @@ func _ready() -> void:
 	add_child(debug_overlay)
 	add_child(wireframe)
 	add_child(patch_view)
+	add_child(grid_floor)
 	add_child(_camera)
 	var light: DirectionalLight3D = DirectionalLight3D.new()
 	light.rotation_degrees = Vector3(-50, -30, 0)
@@ -104,14 +112,21 @@ func _ready() -> void:
 	env.environment.ambient_light_color = Color(0.6, 0.6, 0.65)
 	add_child(env)
 	var layer: CanvasLayer = CanvasLayer.new()
-	_label.position = Vector2(12, 8)
-	layer.add_child(_label)
+	var texts: VBoxContainer = VBoxContainer.new()
+	texts.position = Vector2(12, 8)
+	texts.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_diag_label.visible = false  # diagnostics are hidden at startup (F1)
+	texts.add_child(_label)
+	texts.add_child(_diag_label)
+	layer.add_child(texts)
 	add_child(layer)
+	add_child(hud)
 	_build_scenario()
-	_update_camera()
+	_snap_camera()
 
 
 func _build_scenario() -> void:
+	_manual_steps = 0  # a new world: steps executed on the old one are not reported against it
 	telemetry.detach()  # the previous world (if any) stops reporting; a running recording continues on the new one below
 	renderer.clear()
 	for marker in _markers:
@@ -141,10 +156,8 @@ func _build_scenario() -> void:
 	_add_wheel(assembly.front_wheel, config.front_wheel_radius, config.front_wheel_width, Color(0.85, 0.2, 0.2))
 	_add_wheel(assembly.rear_wheel, config.rear_wheel_radius, config.rear_wheel_width, Color(0.9, 0.8, 0.2))
 
-	# Ground plane: a thin slab whose TOP face is the plane y = 0 (the ground body's COM frame is on the plane).
-	var slab: BoxMesh = BoxMesh.new()
-	slab.size = Vector3(12.0, 0.02, 12.0)
-	renderer.add_mesh(assembly.ground, slab, Color(0.2, 0.22, 0.25), Transform3D(Basis.IDENTITY, Vector3(0.0, -0.01, 0.0)))
+	# The ground is visualised by the persistent GridFloor node (created once in _ready; a visual on the plane y = 0 of the ground body, which
+	# stays the only physical ground). Nothing is added to the renderer for it.
 	for k in 2:
 		var marker: MeshInstance3D = MeshInstance3D.new()
 		var sphere: SphereMesh = SphereMesh.new()
@@ -154,6 +167,7 @@ func _build_scenario() -> void:
 		marker.material_override = StandardMaterial3D.new()
 		add_child(marker)
 		_markers.append(marker)
+	_snap_camera()  # a new world: the camera focus jumps to the new motorcycle (the orbit angles and distance are kept)
 
 
 ## Wheel proxy: a cylinder with its axis along the body-local X axle, a diametral spoke bar and an off-centre valve marker.
@@ -187,16 +201,29 @@ func _process(delta: float) -> void:
 		telemetry.frame_end(delta, paused, advanced)
 	var alpha: float = world.interpolation_alpha() if not paused else 1.0
 	renderer.render(alpha)
+	_update_camera_follow(delta, alpha)
+	# Every fixed step executed since the previous rendered frame: those of advance() (0 when paused) plus the successful manual N steps.
+	hud.steps_last_frame = (int(advanced) if advanced != null else 0) + _manual_steps
+	_manual_steps = 0
+	hud.physics_timestep = world.config.fixed_timestep
 	debug_overlay.update_overlay(alpha)
 	wireframe.update_wireframe(alpha)
 	patch_view.update_patch_view(alpha)
 	_update_contact_markers(alpha)
-	_label.text = "%s\n%s\n%s\n%s\n%s\n%s\n[W/Up] throttle  [S/Down] brake  [A/Left] steer left  [D/Right] steer right  [Space] pause/resume  [N] step (paused)  [R] reset\n[L] local axes  [C] COM  [J] anchors  [G] collision-box + tyre wireframe: %s  [P] contact-patch samples (candidates dim, active bright, tick length = relative normal support; front cyan, rear orange): %s\nCONTROLS (direct inputs, not an engine or rider): throttle %.2f (rear axle torque up to %.0f N m), brake %.2f (up to %.0f / %.0f N m front / rear, opposing the wheel spin), steering %+.2f (motor, up to %.1f rad/s, %.0f N m, limit +-%.2f rad).\nPhysical model: gravity, free hinges, suspension, tyre contacts on the wheels, box-ground contacts on the four structural bodies. Not a ride, not self-balancing: without a rider it falls over.\nGreen marker = touching (patched wheel: aggregate physical patch contact), orange = separated (patched wheel: no physical contact; the marker is then the finite-width geometric lowest point)." % [
-		"PAUSED" if paused else "running", debug_overlay.build_report(), _joint_report(), _fork_report(), _contact_report(), _box_contact_report(),
-		"ON" if wireframe.enabled else "off", "ON" if patch_view.enabled else "off", assembly.controls.throttle, assembly.controls.spec.max_drive_torque, assembly.controls.brake,
-		assembly.controls.spec.max_front_brake_torque, assembly.controls.spec.max_rear_brake_torque, assembly.controls.steering,
-		assembly.controls.spec.max_steering_rate, assembly.controls.spec.max_steering_torque, assembly.controls.spec.steering_limit]
-	_label.text += "\n[F9] start recording  [F10] stop recording  -  " + recorder.status_text()
+	# Compact help / status label: always visible (essential controls and the recorder status only).
+	_label.text = "%s  [W/Up] throttle  [S/Down] brake  [A/Left] steer left  [D/Right] steer right  [Space] pause/resume  [N] step (paused)  [R] reset\n[L] local axes  [C] COM  [J] anchors  [G] collision-box + tyre wireframe: %s  [P] contact-patch samples: %s\n[F9] start recording  [F10] stop recording  -  %s\n[F1] diagnostics (HUD panel and telemetry text): %s  [F2] HUD compact/expanded  [Home] reset camera  mouse drag orbit, wheel zoom (camera follows the chassis)" % [
+		"PAUSED" if paused else "running", "ON" if wireframe.enabled else "off", "ON" if patch_view.enabled else "off", recorder.status_text(),
+		"ON" if hud.hud_visible else "off"]
+	# Telemetry text: shown and built only while the diagnostics are enabled (F1), compact or expanded (F2) exactly like the HUD panel.
+	_diag_label.visible = hud.hud_visible
+	if hud.hud_visible:
+		_diag_label.text = debug_overlay.build_report()  # compact: the simulation summary
+		if hud.expanded:  # expanded (F2): everything else, the same state as the HUD panel
+			_diag_label.text += "\n%s\n%s\n%s\n%s\n[P] samples: candidates dim, active bright, tick length = relative normal support; front cyan, rear orange.\nCONTROLS (direct inputs, not an engine or rider): throttle %.2f (rear axle torque up to %.0f N m), brake %.2f (up to %.0f / %.0f N m front / rear, opposing the wheel spin), steering %+.2f (motor, up to %.1f rad/s, %.0f N m, limit +-%.2f rad).\nPhysical model: gravity, free hinges, suspension, tyre contacts on the wheels, box-ground contacts on the four structural bodies. Not a ride, not self-balancing: without a rider it falls over.\nGreen marker = touching (patched wheel: aggregate physical patch contact), orange = separated (patched wheel: no physical contact; the marker is then the finite-width geometric lowest point)." % [
+				_joint_report(), _fork_report(), _contact_report(), _box_contact_report(),
+				assembly.controls.throttle, assembly.controls.spec.max_drive_torque, assembly.controls.brake,
+				assembly.controls.spec.max_front_brake_torque, assembly.controls.spec.max_rear_brake_torque, assembly.controls.steering,
+				assembly.controls.spec.max_steering_rate, assembly.controls.spec.max_steering_torque, assembly.controls.spec.steering_limit]
 
 
 ## Translates the keyboard into the control inputs (zero when nothing is pressed). Called once per frame; the control component reads the
@@ -369,9 +396,16 @@ func _unhandled_input(event: InputEvent) -> void:
 				start_recording()
 			KEY_F10:
 				stop_recording()
+			KEY_F1:
+				hud.toggle()
+				_diag_label.visible = hud.hud_visible  # one state for the HUD panel and the telemetry text
+			KEY_F2:
+				hud.toggle_expanded()
+			OrbitFollowCamera.RESET_KEY:
+				_camera.reset_view()
 			KEY_N:
-				if paused and world != null:
-					world.step()
+				if paused and world != null and world.step():
+					_manual_steps += 1
 			KEY_R:
 				_build_scenario()
 			KEY_L:
@@ -384,18 +418,19 @@ func _unhandled_input(event: InputEvent) -> void:
 				wireframe.toggle()
 			KEY_P:
 				patch_view.toggle()
-	elif event is InputEventMouseMotion and (event.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0:
-		_yaw -= event.relative.x * 0.005
-		_pitch = clampf(_pitch - event.relative.y * 0.005, -1.5, 1.5)
-		_update_camera()
-	elif event is InputEventMouseButton and event.pressed:
-		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
-			_distance = maxf(1.0, _distance * 0.92)
-		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			_distance = minf(20.0, _distance * 1.08)
-		_update_camera()
+	elif _camera.handle_input(event):
+		pass
 
 
-func _update_camera() -> void:
-	var rot: Basis = Basis.from_euler(Vector3(_pitch, _yaw, 0.0))
-	_camera.transform = Transform3D(rot, _target + rot * Vector3(0, 0, _distance))
+## Target of the camera: the interpolated PUBLISHED pose of the chassis (read-only; the camera never writes physical state).
+func _camera_target(alpha: float) -> Vector3:
+	return _pose(assembly.chassis, alpha).origin
+
+
+func _snap_camera() -> void:
+	if assembly != null and assembly.chassis != null:
+		_camera.snap_to(_camera_target(1.0))
+
+
+func _update_camera_follow(delta: float, alpha: float) -> void:
+	_camera.update_follow(delta, _camera_target(alpha))
