@@ -379,11 +379,21 @@ func test_scene_f1_shows_and_hides_all_diagnostics_and_f2_acts_only_while_they_a
 	scene._unhandled_input(key_event(KEY_F1))
 	scene._process(0.016)
 	check(scene.hud.hud_visible and scene._diag_label.visible and scene.hud._panel.visible, "F1 shows the HUD panel and the telemetry text together")
-	for needle in ["KE =", "max joint error", "fork:", "tyre contacts", "box-ground corner contacts", "CONTROLS", "Physical model", "Green marker", "[P] samples"]:
-		check(needle in scene._diag_label.text, "the telemetry keeps its content: '%s'" % needle)
 	check(not scene.hud.expanded and not ("physics dt" in scene.hud.current_text()), "the HUD is compact after F1")
+	for needle in ["KE =", "max joint error"]:
+		check(needle in scene._diag_label.text, "compact telemetry shows the summary: '%s'" % needle)
+	for needle in ["fork:", "tyre contacts", "box-ground corner contacts", "CONTROLS", "Physical model", "Green marker", "[P] samples"]:
+		check(not (needle in scene._diag_label.text), "compact telemetry omits the detail: '%s'" % needle)
 	scene._unhandled_input(key_event(KEY_F2))
-	check(scene.hud.expanded and "physics dt" in scene.hud.current_text(), "F2 expands it while shown")
+	scene._process(0.016)
+	check(scene.hud.expanded and "physics dt" in scene.hud.current_text(), "F2 expands the HUD panel while shown")
+	for needle in ["KE =", "max joint error", "fork:", "tyre contacts", "box-ground corner contacts", "CONTROLS", "Physical model", "Green marker", "[P] samples"]:
+		check(needle in scene._diag_label.text, "F2 expands the telemetry too, with all its content: '%s'" % needle)
+	scene._unhandled_input(key_event(KEY_F2))
+	scene._process(0.016)
+	check(not scene.hud.expanded and not ("tyre contacts" in scene._diag_label.text) and "KE =" in scene._diag_label.text, "F2 collapses both again")
+	scene._unhandled_input(key_event(KEY_F2))
+	scene._process(0.016)
 	scene._unhandled_input(key_event(KEY_F1))
 	check(not scene.hud.hud_visible and not scene._diag_label.visible and not scene.hud._panel.visible, "F1 hides everything again")
 	scene._unhandled_input(key_event(KEY_F2))

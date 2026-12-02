@@ -214,14 +214,16 @@ func _process(delta: float) -> void:
 	_label.text = "%s  [W/Up] throttle  [S/Down] brake  [A/Left] steer left  [D/Right] steer right  [Space] pause/resume  [N] step (paused)  [R] reset\n[L] local axes  [C] COM  [J] anchors  [G] collision-box + tyre wireframe: %s  [P] contact-patch samples: %s\n[F9] start recording  [F10] stop recording  -  %s\n[F1] diagnostics (HUD panel and telemetry text): %s  [F2] HUD compact/expanded  [Home] reset camera  mouse drag orbit, wheel zoom (camera follows the chassis)" % [
 		"PAUSED" if paused else "running", "ON" if wireframe.enabled else "off", "ON" if patch_view.enabled else "off", recorder.status_text(),
 		"ON" if hud.hud_visible else "off"]
-	# Detailed telemetry text: shown and built only while the diagnostics are enabled (F1), the same state as the HUD panel.
+	# Telemetry text: shown and built only while the diagnostics are enabled (F1), compact or expanded (F2) exactly like the HUD panel.
 	_diag_label.visible = hud.hud_visible
 	if hud.hud_visible:
-		_diag_label.text = "%s\n%s\n%s\n%s\n%s\n[P] samples: candidates dim, active bright, tick length = relative normal support; front cyan, rear orange.\nCONTROLS (direct inputs, not an engine or rider): throttle %.2f (rear axle torque up to %.0f N m), brake %.2f (up to %.0f / %.0f N m front / rear, opposing the wheel spin), steering %+.2f (motor, up to %.1f rad/s, %.0f N m, limit +-%.2f rad).\nPhysical model: gravity, free hinges, suspension, tyre contacts on the wheels, box-ground contacts on the four structural bodies. Not a ride, not self-balancing: without a rider it falls over.\nGreen marker = touching (patched wheel: aggregate physical patch contact), orange = separated (patched wheel: no physical contact; the marker is then the finite-width geometric lowest point)." % [
-			debug_overlay.build_report(), _joint_report(), _fork_report(), _contact_report(), _box_contact_report(),
-			assembly.controls.throttle, assembly.controls.spec.max_drive_torque, assembly.controls.brake,
-			assembly.controls.spec.max_front_brake_torque, assembly.controls.spec.max_rear_brake_torque, assembly.controls.steering,
-			assembly.controls.spec.max_steering_rate, assembly.controls.spec.max_steering_torque, assembly.controls.spec.steering_limit]
+		_diag_label.text = debug_overlay.build_report()  # compact: the simulation summary
+		if hud.expanded:  # expanded (F2): everything else, the same state as the HUD panel
+			_diag_label.text += "\n%s\n%s\n%s\n%s\n[P] samples: candidates dim, active bright, tick length = relative normal support; front cyan, rear orange.\nCONTROLS (direct inputs, not an engine or rider): throttle %.2f (rear axle torque up to %.0f N m), brake %.2f (up to %.0f / %.0f N m front / rear, opposing the wheel spin), steering %+.2f (motor, up to %.1f rad/s, %.0f N m, limit +-%.2f rad).\nPhysical model: gravity, free hinges, suspension, tyre contacts on the wheels, box-ground contacts on the four structural bodies. Not a ride, not self-balancing: without a rider it falls over.\nGreen marker = touching (patched wheel: aggregate physical patch contact), orange = separated (patched wheel: no physical contact; the marker is then the finite-width geometric lowest point)." % [
+				_joint_report(), _fork_report(), _contact_report(), _box_contact_report(),
+				assembly.controls.throttle, assembly.controls.spec.max_drive_torque, assembly.controls.brake,
+				assembly.controls.spec.max_front_brake_torque, assembly.controls.spec.max_rear_brake_torque, assembly.controls.steering,
+				assembly.controls.spec.max_steering_rate, assembly.controls.spec.max_steering_torque, assembly.controls.spec.steering_limit]
 
 
 ## Translates the keyboard into the control inputs (zero when nothing is pressed). Called once per frame; the control component reads the
