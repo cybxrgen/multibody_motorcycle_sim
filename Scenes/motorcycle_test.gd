@@ -20,7 +20,7 @@ extends Node3D
 ## brake (opposing torque on both wheels), A / Left and D / Right steering (steering-hinge motor, limited torque and angle). Releasing a
 ## key returns that input to zero (no torque; at zero steering the steering motor is released and the hinge is free). It is NOT an engine, clutch,
 ## gearbox, drivetrain, brake system or rider: no balancing, no countersteering. The manual path has no controller; the only closed-loop facility is the
-## optional TEMPORARY steering-angle PID test mode of M2.5.4.4 (off by default, opened with F3), which is not a rider model and does not balance.
+## optional TEMPORARY PID test modes of M2.5.4.4 / M2.5.4.5 (off by default, opened with F3): steering angle on the hinge motor, and target lean (A/D choose a lean angle, a PID countersteers with hinge torque); neither is a rider model and neither balances the chassis from outside.
 ##
 ## NOT a ride, NOT self-balancing, NOT a complete tyre model: the patch is a compliant rigid-wheel contact model, not a deformable or empirical tyre,
 ## and it is not a roll-stability model (it only gives the contact its finite-width lateral lever arm); a riderless motorcycle has no rider, controller
@@ -40,7 +40,7 @@ extends Node3D
 ## L local axes, C COM markers, J anchors, F9 start / F10 stop the runtime performance recording (M2.5.4.2, JSON Lines under user://logs/; a
 ## status line is added to the label; observability only, no physics effect), G wireframe (off by default): the PHYSICAL collision boxes (the same MotorcycleCollisionBox objects that generate the
 ## box-ground contacts) in white, plus the finite-width tyre surfaces (front green, rear violet; geometry only, no wheel box), P contact-patch samples (candidates dim, active bright; read-only), F1 show/hide ALL diagnostics (the HUD panel with rendered FPS and frame time AND the detailed telemetry text; hidden by default, only the compact help line stays), F2 HUD compact/expanded (only while the diagnostics are shown),
-## F3 opens / closes the PID test panel (M2.5.4.4: a window-like panel to select the mode, edit the setpoint and gains, reset and read the controller; a TEMPORARY test controller on the existing steering hinge motor, not a rider, not balancing),
+## F3 opens / closes the PID test panel (M2.5.4.4 / M2.5.4.5: a window-like panel with sliders to select the mode (Disabled, Steering angle, Target lean), tune it, reset and read the controller; a TEMPORARY test controller on the existing steering hinge motor, not a rider, not balancing),
 ## mouse drag orbit, wheel zoom, Home reset the orbit-follow camera (M2.5.4.3; the camera follows the interpolated published chassis pose, presentation only).
 
 const TireGeometry = preload("res://Simulation/Motorcycle/tire_geometry.gd")
@@ -145,7 +145,9 @@ func _build_scenario() -> void:
 	# the tyre surfaces are drawn by the G wireframe, the patches' candidate / active samples by the P view.
 	var config = MotorcyclePrototype.config_with_patches()
 	if assembly != null and assembly.controls != null:
-		_pid_saved = {"mode": assembly.controls.mode, "kp": assembly.controls.pid.kp, "ki": assembly.controls.pid.ki, "kd": assembly.controls.pid.kd, "setpoint": assembly.controls.pid.setpoint}
+		var cs = assembly.controls
+		_pid_saved = {"mode": cs.mode, "kp": cs.pid.kp, "ki": cs.pid.ki, "kd": cs.pid.kd, "setpoint": cs.pid.setpoint,
+			"lean_kp": cs.lean_pid.kp, "lean_ki": cs.lean_pid.ki, "lean_kd": cs.lean_pid.kd, "lean_max": cs.lean_max_angle, "lean_rate": cs.lean_rate, "lean_torque": cs.lean_torque_limit}
 	assembly = MotorcycleBuilder.build(config, world)
 	if assembly == null:
 		push_error("motorcycle_test: the assembly could not be built.")
@@ -153,6 +155,10 @@ func _build_scenario() -> void:
 	if not _pid_saved.is_empty() and assembly.controls != null:  # the configuration survives a reset, the controller state does not
 		assembly.controls.pid.set_gains(_pid_saved.kp, _pid_saved.ki, _pid_saved.kd)
 		assembly.controls.set_pid_setpoint(_pid_saved.setpoint)
+		assembly.controls.lean_pid.set_gains(_pid_saved.lean_kp, _pid_saved.lean_ki, _pid_saved.lean_kd)
+		assembly.controls.set_lean_max_angle(_pid_saved.lean_max)
+		assembly.controls.set_lean_rate(_pid_saved.lean_rate)
+		assembly.controls.set_lean_torque_limit(_pid_saved.lean_torque)
 		assembly.controls.set_mode(_pid_saved.mode)
 	if assembly.controls != null:
 		pid_panel.bind(assembly.controls)
