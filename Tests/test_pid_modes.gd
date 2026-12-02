@@ -374,110 +374,124 @@ func key(scene, keycode: int) -> void:
 	scene._unhandled_input(e)
 
 
-func test_scene_keys_select_mode_edit_parameters_and_reset() -> void:
+func test_f3_opens_and_closes_the_panel_and_the_old_keys_are_gone() -> void:
 	var scene = make_scene()
-	var c = scene.assembly.controls
-	scene._process(0.016)  # builds the label text
-	check(c.mode == c.Mode.MANUAL and "PID mode: MANUAL" in scene.pid_status_line() and scene.pid_status_line() in scene._label.text, "starts in MANUAL, the status line says so")
-	key(scene, KEY_F4)
 	scene._process(0.016)
-	check(c.mode == c.Mode.STEERING_ANGLE and "PID-CONTROLLED" in scene.pid_status_line() and c.pid.enabled and scene._label.text.count("\n") <= 3 and "PID-CONTROLLED" in scene._label.text, "F4 selects STEERING ANGLE; the status line shows PID authority")
-	key(scene, KEY_EQUAL)
-	check(absf(c.pid.setpoint - 0.01) < 1.0e-12, "= raises the selected parameter (setpoint 0.01 rad)")
-	key(scene, KEY_F5)
-	key(scene, KEY_EQUAL)
-	check(absf(c.pid.kp - 9.0) < 1.0e-12, "F5 selects Kp, = adds 1 (9.0)")
-	key(scene, KEY_MINUS)
-	key(scene, KEY_MINUS)
-	check(absf(c.pid.kp - 7.0) < 1.0e-12, "- lowers it")
-	key(scene, KEY_F5)
-	key(scene, KEY_MINUS)
-	check(c.pid.ki == 0.0, "a gain never goes below 0")
-	key(scene, KEY_F5)
-	key(scene, KEY_EQUAL)
-	check(absf(c.pid.kd - 0.05) < 1.0e-12, "Kd selected and raised")
-	key(scene, KEY_F5)  # back to the setpoint
-	for k in 80:
-		key(scene, KEY_EQUAL)
-	check(absf(c.pid.setpoint - c.spec.steering_limit) < 1.0e-12, "the setpoint saturates at the steering limit (%s)" % c.pid.setpoint)
-	scene._process(0.05)
-	for k in 5:
-		scene._process(0.05)
-	check(c.pid.update_count > 0, "the PID runs while the scene steps")
-	key(scene, KEY_F6)
-	check(c.pid.update_count == 0 and c.pid.integral == 0.0 and c.mode == c.Mode.STEERING_ANGLE and c.pid.setpoint != 0.0, "F6 resets the state only (mode and configuration kept)")
+	check(not scene.pid_panel.is_open() and not scene.pid_panel.visible, "the panel starts closed")
+	check("[F3] PID panel: closed" in scene._label.text and scene._label.text.count("\n") <= 3, "the help line mentions F3 and stays within 4 lines")
+	var c = scene.assembly.controls
+	var before: PackedByteArray = fingerprint(scene.world)
 	key(scene, KEY_F3)
-	check(c.mode == c.Mode.DISABLED and not scene.assembly.steering_joint.motor_enabled and "DISABLED" in scene.pid_status_line(), "F3 disables and releases the motor")
+	check(scene.pid_panel.is_open() and scene.pid_panel.visible, "F3 opens it")
+	scene._process(0.016)
+	check("open" in scene._label.text, "the help line shows it open")
 	key(scene, KEY_F3)
-	check(c.mode == c.Mode.STEERING_ANGLE, "F3 again restores the last selected mode")
-	key(scene, KEY_F4)
-	check(c.mode == c.Mode.MANUAL and not scene.assembly.steering_joint.motor_enabled, "F4 back to MANUAL releases the motor")
+	check(not scene.pid_panel.is_open(), "F3 closes it")
+	# The former keyboard tuning keys do nothing any more.
+	for k in [KEY_F4, KEY_F5, KEY_F6, KEY_EQUAL, KEY_MINUS, KEY_KP_ADD, KEY_KP_SUBTRACT]:
+		key(scene, k)
+	check(c.mode == c.Mode.MANUAL and c.pid.kp == 8.0 and c.pid.setpoint == 0.0 and not scene.pid_panel.is_open(), "F4/F5/F6/= / - no longer change mode, gains or setpoint")
+	check(not ("PID mode" in scene._label.text) and not ("PID test controller" in scene._diag_label.text), "no PID text in the help line or the telemetry")
 	free_scene(scene)
 
 
-func test_scene_pid_hud_text_shows_mode_units_saturation_and_details() -> void:
+func test_panel_widgets_drive_the_controller_through_its_validated_api() -> void:
 	var scene = make_scene()
-	key(scene, KEY_F1)
-	key(scene, KEY_F4)
+	var panel = scene.pid_panel
 	var c = scene.assembly.controls
-	c.pid.kp = 1000.0  # saturates immediately
+	key(scene, KEY_F3)
+	check(panel.mode_option.item_count == 3 and panel.mode_option.selected == c.Mode.MANUAL, "three modes listed, Manual selected")
+	panel.mode_option.select(2)
+	panel._on_mode_selected(2)
+	check(c.mode == c.Mode.STEERING_ANGLE and c.pid.enabled, "choosing the PID mode in the panel selects it")
+	panel.setpoint_spin.value = 0.2
+	panel.kp_spin.value = 5.0
+	panel.ki_spin.value = 1.5
+	panel.kd_spin.value = 0.25
+	# A SpinBox outside the scene tree does not emit value_changed, so the handlers are invoked as the signal would (the real signal path in a
+	# running tree was checked by a scripted run, see TESTING.md).
+	panel._on_setpoint_changed(panel.setpoint_spin.value)
+	panel._on_gain_changed(0.0)
+	check(absf(c.pid.setpoint - 0.2) < 1.0e-12 and c.pid.kp == 5.0 and c.pid.ki == 1.5 and c.pid.kd == 0.25, "setpoint and gain fields reach the controller")
+	check(absf(panel.setpoint_spin.max_value - c.spec.steering_limit) < 1.0e-12, "the setpoint field is bounded by the steering limit")
+	panel._on_setpoint_changed(c.spec.steering_limit + 0.3)  # a refused value is not applied and the widget shows the real one
+	check(absf(c.pid.setpoint - 0.2) < 1.0e-12 and absf(panel.setpoint_spin.value - 0.2) < 1.0e-12, "an out-of-range setpoint is refused, the field reverts")
+	for k in 10:
+		scene._process(0.05)
+	check(c.pid.update_count > 0 and "Measured" in panel.readout_label.text and "rad/s" in panel.readout_label.text and "PID-CONTROLLED" in panel.authority_label.text, "readouts show measurement, output and units, and the steering authority")
+	panel._on_reset_pressed()
+	check(c.pid.update_count == 0 and c.pid.integral == 0.0 and c.mode == c.Mode.STEERING_ANGLE and c.pid.kp == 5.0, "the reset button clears the state only")
+	panel.mode_option.select(0)
+	panel._on_mode_selected(0)
+	check(c.mode == c.Mode.DISABLED and not scene.assembly.steering_joint.motor_enabled and "MANUAL" in panel.authority_label.text, "Disabled releases the motor and the panel says steering is manual")
+	free_scene(scene)
+
+
+func test_panel_shows_saturation_and_invalid_input() -> void:
+	var scene = make_scene()
+	var panel = scene.pid_panel
+	var c = scene.assembly.controls
+	key(scene, KEY_F3)
+	c.set_pid_gains(1000.0, 0.0, 0.0)
 	c.set_pid_setpoint(0.4)
+	c.set_mode(c.Mode.STEERING_ANGLE)
 	for k in 3:
 		scene._process(0.02)
-	var text: String = scene._diag_label.text
-	check("STEERING ANGLE" in text and "rad" in text and "rad/s" in text, "compact report: mode and units")
-	check("SATURATED" in text, "saturation is visible")
-	check(not ("integral" in text), "compact view omits the detail")
-	key(scene, KEY_F2)
-	scene._process(0.02)
-	text = scene._diag_label.text
-	check("Kp" in text and "integral" in text and "error" in text and "torque cap" in text, "expanded report: gains, error, integral, terms, limits")
-	check("not a rider model" in text, "the report says what it is not")
+	check("LIMITED" in panel.readout_label.text, "output saturation is visible")
+	c.pid.setpoint = INF  # written directly
+	c.apply_forces(1.0 / 120.0, scene.world.config)
+	panel.refresh()
+	check("INVALID" in panel.readout_label.text, "an invalid input is shown")
 	free_scene(scene)
 
 
-func test_scene_pause_does_not_update_the_pid_and_manual_step_updates_once() -> void:
+func test_pause_does_not_update_the_pid_and_manual_step_updates_once() -> void:
 	var scene = make_scene()
-	key(scene, KEY_F4)
-	scene._process(0.03)
 	var c = scene.assembly.controls
+	c.set_mode(c.Mode.STEERING_ANGLE)
+	scene._process(0.03)
 	key(scene, KEY_SPACE)
 	var n: int = c.pid.update_count
 	for k in 30:
-		scene._process(0.5)  # half a second of wall clock per frame while paused
-	check(scene.paused and c.pid.update_count == n and c.pid.integral == c.pid.integral, "paused: wall-clock time makes no PID update (%d)" % n)
+		scene._process(0.5)
+	check(scene.paused and c.pid.update_count == n, "paused: wall-clock time makes no PID update (%d)" % n)
 	key(scene, KEY_N)
 	key(scene, KEY_N)
 	check(c.pid.update_count == n + 2, "two N steps, two updates")
 	free_scene(scene)
 
 
-func test_scene_reset_keeps_the_configuration_and_clears_the_state() -> void:
+func test_scene_reset_rebinds_the_panel_keeps_the_configuration_and_clears_the_state() -> void:
 	var scene = make_scene()
-	key(scene, KEY_F4)
 	var c = scene.assembly.controls
 	c.set_pid_gains(5.0, 2.0, 0.3)
 	c.set_pid_setpoint(0.2)
+	c.set_mode(c.Mode.STEERING_ANGLE)
+	key(scene, KEY_F3)
 	for k in 10:
 		scene._process(0.05)
 	check(c.pid.update_count > 0, "ran")
 	key(scene, KEY_R)
 	var c2 = scene.assembly.controls
-	check(c2 != c and c2.mode == c2.Mode.STEERING_ANGLE and c2.pid.kp == 5.0 and c2.pid.ki == 2.0 and c2.pid.kd == 0.3 and absf(c2.pid.setpoint - 0.2) < 1.0e-12, "configuration and mode survive R")
+	check(c2 != c and scene.pid_panel.controls == c2 and scene.pid_panel.is_open(), "the panel is rebound to the new controls and stays open")
+	check(c2.mode == c2.Mode.STEERING_ANGLE and c2.pid.kp == 5.0 and c2.pid.ki == 2.0 and c2.pid.kd == 0.3 and absf(c2.pid.setpoint - 0.2) < 1.0e-12, "configuration and mode survive R")
+	check(scene.pid_panel.kp_spin.value == 5.0 and scene.pid_panel.mode_option.selected == c2.Mode.STEERING_ANGLE, "the widgets mirror it")
 	check(c2.pid.update_count == 0 and c2.pid.integral == 0.0 and not c2.pid.has_previous_measurement(), "controller state is fresh after R")
 	free_scene(scene)
 
 
-func test_scene_pid_keys_do_not_touch_the_simulation_and_collide_with_nothing() -> void:
+func test_panel_actions_do_not_touch_the_simulation_and_f3_collides_with_nothing() -> void:
 	var scene = make_scene()
 	scene._process(0.016)
 	scene.paused = true
 	var before: PackedByteArray = fingerprint(scene.world)
 	var steps: int = scene.world.step_count
-	for k in [KEY_F3, KEY_F4, KEY_F5, KEY_EQUAL, KEY_MINUS, KEY_F6, KEY_F3]:
-		key(scene, k)
-	check(fingerprint(scene.world) == before and scene.world.step_count == steps, "the PID keys change no body state and make no step")
+	key(scene, KEY_F3)
+	scene.pid_panel._on_gain_changed(0.0)
+	scene.pid_panel._on_reset_pressed()
+	scene.pid_panel.refresh()
+	key(scene, KEY_F3)
+	check(fingerprint(scene.world) == before and scene.world.step_count == steps, "opening, editing, resetting and closing the panel change no body state and make no step")
 	var used: Array = [KEY_W, KEY_UP, KEY_S, KEY_DOWN, KEY_A, KEY_LEFT, KEY_D, KEY_RIGHT, KEY_SPACE, KEY_N, KEY_R, KEY_L, KEY_C, KEY_J, KEY_G, KEY_P, KEY_F1, KEY_F2, KEY_F9, KEY_F10, KEY_HOME]
-	for k in [KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_EQUAL, KEY_MINUS]:
-		check(not (k in used), "key %s was unassigned" % OS.get_keycode_string(k))
+	check(not (KEY_F3 in used), "F3 was unassigned")
 	free_scene(scene)

@@ -15,12 +15,12 @@ M2.5.4.4: a generic PID test controller with selectable modes, as a temporary in
 - Generic `Simulation/Control/pid_controller.gd` (documented conventions: error sign, derivative on the measurement, conditional-integration plus clamp anti-windup, invalid input handling, checkpoint/rollback).
 - `MotorcycleControls.Mode` DISABLED / MANUAL / STEERING_ANGLE; the closed loop commands only the steering hinge motor (setpoint and measurement: hinge angle in rad, output: motor rate in rad/s within the spec rate limit, unchanged torque cap and hinge limits), once per fixed step. Manual steering is ignored while the PID owns the hinge; neutral/leaving releases the motor.
 - `SimForceProvider.step_aborted()` hook called by `SimWorld._abort_step`, so an aborted step rolls the PID back (the only generic lifecycle change).
-- Scene: F3 / F4 / F5 / `=` / `-` / F6, status segment on the existing help line, PID block in the diagnostics. Recorder schema unchanged (does not record PID state). Stale "no PID" comments corrected.
+- Scene: F3 opens a window-like PID panel (`Simulation/Debug/pid_panel.gd`; mode, setpoint, gains, reset, readouts); the keyboard tuning keys and PID HUD text were removed in the follow-up. Recorder schema unchanged (does not record PID state). Stale "no PID" comments corrected.
 - Documentation: `ARCHITECTURE.md`, `PROJECT_STATE.md`, `PHASE_PLAN.md`, `TESTING.md`, this file. `PHASE_PLAN.md` also now records M2.5.4.3 as merged (PR #33).
 
 ## 4. Verification
-- VERIFIED: baseline 737 passed on `main`; with the change 775 passed, 0 failed, 0 skipped (21593 checks); fresh import and three scene smoke runs clean; seven mutation checks each fail a new test (details `PROJECT_STATE.md`, `TESTING.md`).
-- UNVERIFIED: display, real input devices, HUD layout, performance overhead.
+- VERIFIED: baseline 737 passed on `main`; with the change (PID panel included) 776 passed, 0 failed, 0 skipped (21589 checks); fresh import and three scene smoke runs clean; seven mutation checks each fail a new test (details `PROJECT_STATE.md`, `TESTING.md`).
+- VERIFIED (software rendering, xvfb Vulkan llvmpipe, one screenshot): the panel layout at 1280x720 after fixing its default position. UNVERIFIED: a real display, a real mouse, performance overhead.
 
 ## 5. Next action
 Await the owner's review. M2.5.4 Stages D and E remain pending and unauthorized. Recorder support for PID state and any further mode need a separate assignment.
