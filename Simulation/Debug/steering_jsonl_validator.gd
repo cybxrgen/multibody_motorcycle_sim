@@ -1,0 +1,389 @@
+extends RefCounted
+## Validator for the steering-control state of a runtime recording (M2.5.4.5). It reads the JSON Lines file written by RuntimeRecorder (schema
+## version 2, content built by MotorcycleTelemetryProbe; field list: TESTING.md, "Runtime performance recorder") and reports whether every telemetry
+## sample can be associated with the steering mode that produced it, and whether the recorded steering state is structurally and semantically
+## consistent. It is a diagnostics tool: it never touches the simulation, uses only Godot's built-in JSON (no dependency) and has no scene tree
+## requirement, so tests call it directly and Tools/validate_steering_jsonl.gd wraps it for the command line.
+##
+## WHAT IT CHECKS (error codes in brackets; every error carries the 1-based line number of the offending line)
+##  1. each line is one valid JSON object [MALFORMED_JSON, NOT_AN_OBJECT, MISSING_TYPE]; the first record is the session record [SESSION_NOT_FIRST]
+##     and there is only one [DUPLICATE_SESSION]; nothing follows the end record [RECORD_AFTER_END]; time `t` never decreases [TIME_DECREASES]
+##  2. the schema version is the supported one [UNSUPPORTED_SCHEMA]: version 1 recordings carry no steering state, so no sample can be attributed
+##  3. the session record describes the steering controller (initial mode, PID configuration) [SESSION_CONTROLLER_MISSING, SESSION_FIELD_INVALID]
+##  4. step records are numbered consecutively from 0 [STEP_INDEX]
+##  5. every step record has a `steering` key; its value is null only when the step's controls were not evaluated (`inputs_applied` false), never as a
+##     substitute for a Disabled sample [STEERING_KEY_MISSING, STEERING_STATE_MISSING, STEERING_STATE_UNEXPECTED]
+##  6. the mode is one of disabled / manual / steering_angle [MODE_INVALID]
+##  7. the motor representation is consistent: a released motor has null target speed and torque cap, an enabled motor finite numbers, Disabled never
+##     enables the motor, Manual enables it exactly when the manual steering input is not 0 with target = input * max rate, Steering angle enables it
+##     exactly when the PID update was valid with target = PID output [MOTOR_INCONSISTENT]
+##     and an enabled motor's `max_torque` equals the session's configured `controller.steering.max_steering_torque` (the one authority MotorcycleControls
+##     sets in Manual and in Steering angle) [TORQUE_CAP_MISMATCH]; that configured value must itself be a finite number > 0 [SESSION_FIELD_INVALID]
+##  8. Steering angle records carry the full PID object with finite numbers (when valid), error = setpoint - measurement, and a PID configuration
+##     (session snapshot or steering_pid_config event) is known [PID_MISSING, PID_FIELD_INVALID, PID_INCONSISTENT, PID_CONFIG_MISSING]
+##  9. Disabled and Manual records carry no PID values (a non-null `pid` there would present stale or inactive PID state as current) [PID_STALE]
+## 10. steering_mode_change events: valid, different modes, `previous_mode` equal to the last known mode, `next_step` equal to the index of the next
+##     step record in the file, and every step's mode equal to the mode the preceding events and steps imply [TRANSITION_INVALID, TRANSITION_NOOP,
+##     TRANSITION_PREVIOUS_MISMATCH, TRANSITION_ORDER, MODE_CHANGE_UNRECORDED]; steering_pid_config events: finite values, min < max, ordered the same way
+##     [PID_CONFIG_INVALID, TRANSITION_ORDER]
+## 11. a summary states whether the recording contains enough information to associate each telemetry sample with its mode (`attribution_complete`).
+##
+## WHAT IT CANNOT ESTABLISH: that the file is a real interactive recording rather than an equally consistent fabricated one; that the recorded numbers
+## are physically right (it checks representation, ordering and internal consistency, not the dynamics); that the hinge motor really did what the
+## record says (the record is the only evidence); anything about records lost before writing except what the end record's counters state; or that the
+## simulation behaved well (no performance or playability judgement).
+
+const SUPPORTED_SCHEMA: int = 2
+const MODES: Array = ["disabled", "manual", "steering_angle"]
+const MAX_REPORTED: int = 200  # errors and warnings kept in the report (the counts are exact)
+const TOLERANCE: float = 1.0e-9  # relative, for values that went through the JSON text round trip
+const TORQUE_TOLERANCE: float = 1.0e-12  # relative, for the torque cap: a constant that the round trip changes by at most ~1e-16, so any real difference is far above this
+
+var _report: Dictionary = {}
+var _line: int = 0
+var _session_seen: bool = false
+var _end_seen: bool = false
+var _semantic: bool = true  # false when the schema cannot carry steering state (no per-step checks)
+var _expected_mode: String = ""  # the mode implied by the session record, the events and the steps so far ("" = unknown)
+var _max_rate: Variant = null
+var _max_torque: Variant = null  # the configured steering torque cap (N m) from the session record
+var _config_known: bool = false
+var _pid_limits: Variant = null
+var _last_step: int = -1
+var _last_t: float = -1.0
+
+
+## Validates a recording file, reading it line by line. A file that cannot be opened is reported as one FILE_UNREADABLE error.
+func validate_file(path: String) -> Dictionary:
+	_begin()
+	var file: FileAccess = FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		_error(0, "FILE_UNREADABLE", "cannot open %s (error %d)" % [path, FileAccess.get_open_error()])
+		return _finish()
+	var number: int = 0
+	while not file.eof_reached():
+		var text: String = file.get_line()
+		if file.eof_reached() and text == "":
+			break  # the empty remainder after the final newline is not a line
+		number += 1
+		_line_text(number, text)
+	file.close()
+	return _finish()
+
+
+## Validates the lines of a recording (without line terminators).
+func validate_lines(lines: PackedStringArray) -> Dictionary:
+	_begin()
+	for i in lines.size():
+		_line_text(i + 1, lines[i])
+	return _finish()
+
+
+## Human-readable summary of a report (the CLI's default output).
+static func format_report(report: Dictionary) -> String:
+	var out: PackedStringArray = PackedStringArray()
+	out.append("RESULT: %s" % ("PASS" if report.ok else "FAIL"))
+	out.append("lines: %d   schema_version: %s" % [report.lines, str(report.schema_version) if report.schema_version != null else "unknown"])
+	out.append("record types: %s" % JSON.stringify(report.record_types))
+	out.append("telemetry samples (step records): %d" % report.telemetry_samples)
+	out.append("steering mode transitions: %d   pid config events: %d" % [report.mode_transitions, report.pid_config_events])
+	out.append("steering modes seen (samples per mode): %s" % JSON.stringify(report.modes_seen))
+	out.append("samples without steering state (controls not evaluated): %d" % report.samples_without_steering_state)
+	out.append("attribution complete (every sample has a recorded mode): %s" % ("yes" if report.attribution_complete else "no"))
+	out.append("errors: %d   warnings: %d" % [report.error_count, report.warning_count])
+	for e in report.errors:
+		out.append("  ERROR line %d [%s] %s" % [e.line, e.code, e.message])
+	for w in report.warnings:
+		out.append("  WARNING line %d [%s] %s" % [w.line, w.code, w.message])
+	if report.error_count > report.errors.size():
+		out.append("  ... %d more errors not listed" % (report.error_count - report.errors.size()))
+	return "\n".join(out)
+
+
+func _begin() -> void:
+	_report = {"ok": false, "lines": 0, "schema_version": null, "record_types": {}, "event_kinds": {}, "telemetry_samples": 0, "mode_transitions": 0,
+		"pid_config_events": 0, "modes_seen": {}, "samples_with_mode": 0, "samples_without_steering_state": 0, "attribution_complete": false,
+		"error_count": 0, "warning_count": 0, "errors": [], "warnings": []}
+	_line = 0
+	_session_seen = false
+	_end_seen = false
+	_semantic = true
+	_expected_mode = ""
+	_max_rate = null
+	_max_torque = null
+	_config_known = false
+	_pid_limits = null
+	_last_step = -1
+	_last_t = -1.0
+
+
+func _finish() -> Dictionary:
+	if _report.lines > 0 and _session_seen and not _end_seen:
+		_warning(_report.lines, "NO_END_RECORD", "the recording has no end record (not stopped cleanly, or truncated); samples after the last flush may be missing")
+	if _report.lines == 0 and _report.error_count == 0:
+		_error(0, "EMPTY_FILE", "the file has no lines")
+	var steps: int = _report.telemetry_samples
+	_report["attribution_complete"] = _report.error_count == 0 and _semantic and steps > 0 and _report.samples_with_mode == steps
+	_report["ok"] = _report.error_count == 0
+	return _report
+
+
+func _error(line: int, code: String, message: String) -> void:
+	_report.error_count += 1
+	if _report.errors.size() < MAX_REPORTED:
+		_report.errors.append({"line": line, "code": code, "message": message})
+
+
+func _warning(line: int, code: String, message: String) -> void:
+	_report.warning_count += 1
+	if _report.warnings.size() < MAX_REPORTED:
+		_report.warnings.append({"line": line, "code": code, "message": message})
+
+
+static func _is_number(v: Variant) -> bool:
+	return (typeof(v) == TYPE_FLOAT or typeof(v) == TYPE_INT) and is_finite(float(v))
+
+
+static func _is_index(v: Variant) -> bool:
+	return _is_number(v) and floorf(float(v)) == float(v) and float(v) >= 0.0
+
+
+static func _close(a: float, b: float) -> bool:
+	return absf(a - b) <= TOLERANCE * maxf(1.0, maxf(absf(a), absf(b)))
+
+
+func _line_text(number: int, text: String) -> void:
+	_line = number
+	_report.lines = number
+	var json: JSON = JSON.new()
+	if json.parse(text) != OK:
+		_error(number, "MALFORMED_JSON", "not valid JSON (%s)" % json.get_error_message())
+		return
+	if not (json.data is Dictionary):
+		_error(number, "NOT_AN_OBJECT", "the line is valid JSON but not an object")
+		return
+	var rec: Dictionary = json.data
+	if not (rec.get("type") is String):
+		_error(number, "MISSING_TYPE", "the record has no string `type`")
+		return
+	var type: String = rec.type
+	_report.record_types[type] = int(_report.record_types.get(type, 0)) + 1
+	if _end_seen:
+		_error(number, "RECORD_AFTER_END", "a %s record follows the end record" % type)
+	if number == 1 and type != "session":
+		_error(number, "SESSION_NOT_FIRST", "the first record is `%s`, not the session record" % type)
+	if rec.has("t") and _is_number(rec.t):
+		if float(rec.t) < _last_t:
+			_error(number, "TIME_DECREASES", "t=%s is earlier than the previous record's %s" % [rec.t, _last_t])
+		_last_t = maxf(_last_t, float(rec.t))
+	match type:
+		"session":
+			_session(number, rec)
+		"step":
+			_step(number, rec)
+		"event":
+			_event(number, rec)
+		"end":
+			_end_seen = true
+
+
+func _session(number: int, rec: Dictionary) -> void:
+	if _session_seen:
+		_error(number, "DUPLICATE_SESSION", "a second session record")
+		return
+	_session_seen = true
+	var version: Variant = rec.get("schema_version")
+	if _is_index(version):
+		_report.schema_version = int(version)
+	if _report.schema_version != SUPPORTED_SCHEMA:
+		_semantic = false
+		_error(number, "UNSUPPORTED_SCHEMA", "schema_version is %s; only version %d recordings carry the steering state, so no sample can be attributed to a steering mode" % [str(version), SUPPORTED_SCHEMA])
+		return
+	var controller: Variant = rec.get("controller")
+	var steering: Variant = controller.get("steering") if controller is Dictionary else null
+	if not (steering is Dictionary):
+		_error(number, "SESSION_CONTROLLER_MISSING", "the session record has no controller.steering description (the initial mode is unknown)")
+		return
+	var initial: Variant = steering.get("initial_mode")
+	if initial is String and MODES.has(initial):
+		_expected_mode = initial
+	else:
+		_error(number, "SESSION_FIELD_INVALID", "controller.steering.initial_mode is %s, not one of %s" % [JSON.stringify(initial), MODES])
+	if _is_number(steering.get("max_steering_rate")) and float(steering.max_steering_rate) > 0.0:
+		_max_rate = float(steering.max_steering_rate)
+	else:
+		_error(number, "SESSION_FIELD_INVALID", "controller.steering.max_steering_rate must be a finite number > 0")
+	if _is_number(steering.get("max_steering_torque")) and float(steering.max_steering_torque) > 0.0:
+		_max_torque = float(steering.max_steering_torque)
+	else:
+		_error(number, "SESSION_FIELD_INVALID", "controller.steering.max_steering_torque must be a finite number > 0 (it is the reference for every motor torque cap)")
+	var pid: Variant = steering.get("pid")
+	if pid is Dictionary:
+		if _pid_config_valid(pid):
+			_config_known = true
+			_pid_limits = [float(pid.output_min), float(pid.output_max)]
+		else:
+			_error(number, "SESSION_FIELD_INVALID", "controller.steering.pid is not a valid PID configuration (kp, ki, kd, output_min < output_max)")
+	else:
+		_error(number, "SESSION_FIELD_INVALID", "controller.steering.pid is missing")
+
+
+static func _pid_config_valid(pid: Dictionary) -> bool:
+	for key in ["kp", "ki", "kd", "output_min", "output_max"]:
+		if not _is_number(pid.get(key)):
+			return false
+	return float(pid.output_min) < float(pid.output_max)
+
+
+func _step(number: int, rec: Dictionary) -> void:
+	_report.telemetry_samples += 1
+	var index: Variant = rec.get("step")
+	if not _is_index(index) or int(index) != _last_step + 1:
+		_error(number, "STEP_INDEX", "step index is %s, expected %d" % [JSON.stringify(index), _last_step + 1])
+	if _is_index(index):
+		_last_step = int(index)
+	else:
+		_last_step += 1
+	if not _semantic:
+		return
+	if not rec.has("steering"):
+		_error(number, "STEERING_KEY_MISSING", "the step record has no `steering` key (schema %d writes it in every step record)" % SUPPORTED_SCHEMA)
+		return
+	var applied: bool = rec.get("inputs_applied") == true
+	var steering: Variant = rec.steering
+	if steering == null:
+		if applied:
+			_error(number, "STEERING_STATE_MISSING", "inputs_applied is true but the steering state is null: this sample has no recorded mode")
+		else:
+			_report.samples_without_steering_state += 1
+		return
+	if not (steering is Dictionary):
+		_error(number, "STEERING_STATE_MISSING", "`steering` is neither null nor an object")
+		return
+	if not applied:
+		_error(number, "STEERING_STATE_UNEXPECTED", "a steering state is recorded although inputs_applied is not true")
+	var mode: Variant = steering.get("mode")
+	if not (mode is String) or not MODES.has(mode):
+		_error(number, "MODE_INVALID", "steering.mode is %s, not one of %s" % [JSON.stringify(mode), MODES])
+		return
+	_report.samples_with_mode += 1
+	_report.modes_seen[mode] = int(_report.modes_seen.get(mode, 0)) + 1
+	if _expected_mode != "" and mode != _expected_mode:
+		_error(number, "MODE_CHANGE_UNRECORDED", "the step records mode %s but the last known mode is %s and no steering_mode_change event lies between" % [mode, _expected_mode])
+	_expected_mode = mode
+	var motor_ok: bool = _check_motor(number, steering.get("motor"), int(index) if _is_index(index) else _last_step)
+	_check_pid(number, mode, steering, rec, motor_ok)
+
+
+## Returns true when the motor object is structurally valid (the mode-specific checks need it).
+func _check_motor(number: int, motor: Variant, step_index: int) -> bool:
+	if not (motor is Dictionary) or typeof(motor.get("enabled")) != TYPE_BOOL:
+		_error(number, "MOTOR_INCONSISTENT", "steering.motor must be an object with a boolean `enabled`")
+		return false
+	if motor.enabled:
+		if not _is_number(motor.get("target_speed")) or not _is_number(motor.get("max_torque")) or float(motor.max_torque) <= 0.0:
+			_error(number, "MOTOR_INCONSISTENT", "the motor is enabled but target_speed / max_torque are not finite numbers with max_torque > 0")
+			return false
+		# an enabled motor must carry the configured authority; a positive but wrong cap would otherwise pass (a released motor has no cap to compare)
+		if _max_torque != null and absf(float(motor.max_torque) - float(_max_torque)) > TORQUE_TOLERANCE * maxf(1.0, absf(float(_max_torque))):
+			_error(number, "TORQUE_CAP_MISMATCH", "step %d: the enabled motor's max_torque is %s N m but the session configures max_steering_torque %s N m" % [step_index, motor.max_torque, _max_torque])
+			# no early return: the motor object is structurally valid, so the mode-specific checks below still run on this step
+	elif motor.get("target_speed") != null or motor.get("max_torque") != null:
+		_error(number, "MOTOR_INCONSISTENT", "the motor is released but target_speed / max_torque are not null (a released motor has no command)")
+		return false
+	return true
+
+
+func _check_pid(number: int, mode: String, steering: Dictionary, rec: Dictionary, motor_ok: bool) -> void:
+	if not steering.has("pid"):
+		_error(number, "PID_MISSING", "steering.pid is absent (it must be null outside steering_angle mode and an object inside it)")
+		return
+	var pid: Variant = steering.pid
+	var motor: Variant = steering.get("motor")
+	var enabled: bool = motor_ok and motor.enabled
+	match mode:
+		"disabled":
+			if pid != null:
+				_error(number, "PID_STALE", "disabled mode records PID values (the PID is off in this mode)")
+			if enabled:
+				_error(number, "MOTOR_INCONSISTENT", "disabled mode with an enabled steering motor (nobody commands it in this mode)")
+		"manual":
+			if pid != null:
+				_error(number, "PID_STALE", "manual mode records PID values (the PID is idle in this mode)")
+			var inputs: Variant = rec.get("inputs")
+			if motor_ok and inputs is Dictionary and _is_number(inputs.get("steering")):
+				var s: float = float(inputs.steering)
+				if enabled != (s != 0.0):
+					_error(number, "MOTOR_INCONSISTENT", "manual mode: motor enabled=%s but the manual steering input is %s (enabled exactly when the input is not 0)" % [enabled, s])
+				elif enabled and _max_rate != null and not _close(float(motor.target_speed), s * float(_max_rate)):
+					_error(number, "MOTOR_INCONSISTENT", "manual mode: motor target %s differs from steering input * max steering rate (%s)" % [motor.target_speed, s * float(_max_rate)])
+		"steering_angle":
+			if not _config_known:
+				_error(number, "PID_CONFIG_MISSING", "steering_angle sample but no PID configuration (session snapshot or steering_pid_config event) precedes it")
+			if not (pid is Dictionary):
+				_error(number, "PID_MISSING", "steering_angle mode without a PID object")
+				return
+			# JSON numbers parse as floats and `0.0 in [-1, 0, 1]` is false in GDScript, so the saturation is compared as a float
+			if typeof(pid.get("valid")) != TYPE_BOOL or not _is_number(pid.get("saturation")) or not [-1.0, 0.0, 1.0].has(float(pid.saturation)):
+				_error(number, "PID_FIELD_INVALID", "pid.valid must be boolean and pid.saturation -1, 0 or 1")
+				return
+			if pid.valid:
+				for key in ["setpoint", "measurement", "error", "output", "unsaturated_output"]:
+					if not _is_number(pid.get(key)):
+						_error(number, "PID_FIELD_INVALID", "pid.%s is %s although the PID update was valid (finite number required)" % [key, JSON.stringify(pid.get(key))])
+						return
+				if not _close(float(pid.error), float(pid.setpoint) - float(pid.measurement)):
+					_error(number, "PID_INCONSISTENT", "pid.error %s != setpoint - measurement (%s)" % [pid.error, float(pid.setpoint) - float(pid.measurement)])
+				if _pid_limits != null and (float(pid.output) < _pid_limits[0] - TOLERANCE or float(pid.output) > _pid_limits[1] + TOLERANCE):
+					_error(number, "PID_INCONSISTENT", "pid.output %s lies outside the configured output limits %s" % [pid.output, _pid_limits])
+			if motor_ok:
+				if enabled != pid.valid:
+					_error(number, "MOTOR_INCONSISTENT", "steering_angle mode: motor enabled=%s but the PID update valid=%s (the motor is commanded exactly when the update is valid)" % [enabled, pid.valid])
+				elif enabled and pid.valid and not _close(float(motor.target_speed), float(pid.output)):
+					_error(number, "MOTOR_INCONSISTENT", "steering_angle mode: motor target %s differs from the PID output %s" % [motor.target_speed, pid.output])
+
+
+func _event(number: int, rec: Dictionary) -> void:
+	var kind: Variant = rec.get("event")
+	if not (kind is String):
+		_error(number, "MISSING_TYPE", "an event record without a string `event`")
+		return
+	_report.event_kinds[kind] = int(_report.event_kinds.get(kind, 0)) + 1
+	if not _semantic:
+		return
+	match kind:
+		"steering_mode_change":
+			_mode_change(number, rec)
+		"steering_pid_config":
+			_pid_config(number, rec)
+
+
+func _next_step_ok(number: int, rec: Dictionary, kind: String) -> void:
+	var next_step: Variant = rec.get("next_step")
+	if not _is_index(next_step) or int(next_step) != _last_step + 1:
+		_error(number, "TRANSITION_ORDER", "%s has next_step=%s but %d step records precede it, so the next step record has index %d" % [kind, JSON.stringify(next_step), _last_step + 1, _last_step + 1])
+
+
+func _mode_change(number: int, rec: Dictionary) -> void:
+	var previous: Variant = rec.get("previous_mode")
+	var new_mode: Variant = rec.get("new_mode")
+	if not (previous is String and MODES.has(previous)) or not (new_mode is String and MODES.has(new_mode)):
+		_error(number, "TRANSITION_INVALID", "previous_mode / new_mode must each be one of %s (got %s -> %s)" % [MODES, JSON.stringify(previous), JSON.stringify(new_mode)])
+		return
+	_report.mode_transitions += 1
+	_next_step_ok(number, rec, "steering_mode_change")
+	if previous == new_mode:
+		_error(number, "TRANSITION_NOOP", "a transition from %s to the same mode (repeated selection must not create a transition)" % previous)
+	if _expected_mode != "" and previous != _expected_mode:
+		_error(number, "TRANSITION_PREVIOUS_MISMATCH", "previous_mode is %s but the last known mode is %s" % [previous, _expected_mode])
+	_expected_mode = new_mode
+
+
+func _pid_config(number: int, rec: Dictionary) -> void:
+	_report.pid_config_events += 1
+	_next_step_ok(number, rec, "steering_pid_config")
+	if not _pid_config_valid(rec):
+		_error(number, "PID_CONFIG_INVALID", "steering_pid_config needs finite kp, ki, kd and output_min < output_max")
+		return
+	_config_known = true
+	_pid_limits = [float(rec.output_min), float(rec.output_max)]

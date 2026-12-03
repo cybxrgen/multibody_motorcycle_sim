@@ -18,7 +18,27 @@ extends RefCounted
 ##  - steering_angle (rad) = wrapped hinge angle in (-pi, pi] and steering_rate (rad/s) = HingeJointConstraint.angle_rate(). The angle is computed
 ##    here from the joint's public data (the same formula as the joint) instead of calling angle(), which advances the joint's unwrap state.
 ##  - wheel spin (rad/s): the wheel's world angular velocity component along its own axle (+X of the wheel body).
+##
+## Steering-control state (M2.5.4.5, schema version 2; full field list and units: TESTING.md, "Runtime performance recorder"). Each step record carries
+## `steering` = {mode, motor, pid}, built from the last_applied_* snapshots that MotorcycleControls.apply_forces() wrote IN THAT STEP (the consumed
+## mode, the hinge motor command it left in the joint and the PID update it made), never from live fields that may have changed afterwards. It is
+## null, never a default Disabled sample, when apply_forces() did not run exactly once in the step (`inputs_applied` false).
+##  - mode: "disabled" | "manual" | "steering_angle" (or "invalid" for an out-of-range value). Never inferred from inputs, motor or motion.
+##  - motor: {enabled, target_speed (rad/s), max_torque (N m)}; a released motor is {enabled: false, target_speed: null, max_torque: null}, which is
+##    distinct from an enabled motor with target_speed 0.0.
+##  - pid: only in steering_angle: {setpoint (rad), measurement (rad, hinge angle at the START of the step), error (rad), output (rad/s, the motor
+##    target when valid), unsaturated_output (rad/s), saturation (-1, 0, +1), valid}; null in disabled and manual.
+## Two events keep the configuration and the transitions: `steering_mode_change` {previous_mode, new_mode, next_step, sim_step, sim_time, epoch} is
+## written when MotorcycleControls emits mode_changed (between steps; it precedes the record of the first step in the new mode, `next_step` is that
+## record's step index), and `steering_pid_config` {kp 1/s, ki 1/s^2, kd -, output_min / output_max rad/s, next_step, ...} is written at the start of
+## the first step after attach and whenever the gains or limits differ from the last written values. Everything goes through the recorder's buffer.
 const RuntimeRecorder = preload("res://Simulation/Debug/runtime_recorder.gd")
+const MotorcycleControls = preload("res://Simulation/Motorcycle/motorcycle_controls.gd")
+
+const EVENT_MODE_CHANGE: String = "steering_mode_change"
+const EVENT_PID_CONFIG: String = "steering_pid_config"
+const MODE_NAMES: Array = ["disabled", "manual", "steering_angle"]
+const MODE_INVALID: String = "invalid"
 
 var recorder: RuntimeRecorder = null
 var assembly = null
@@ -26,6 +46,13 @@ var world = null
 ## Incremented by the scene at every reset; lets the analysis separate simulated worlds inside one recording.
 var epoch: int = 0
 
+var _controls = null  # the MotorcycleControls whose mode_changed signal is connected (null when detached)
+var _pid_config_known: bool = false  # a steering_pid_config (or the session snapshot) holds the values below
+var _cfg_kp: float = 0.0
+var _cfg_ki: float = 0.0
+var _cfg_kd: float = 0.0
+var _cfg_min: float = 0.0
+var _cfg_max: float = 0.0
 var _begin_usec: int = 0
 var _begin_apply_count: int = 0
 var _begin_step_count: int = 0
@@ -41,12 +68,19 @@ func attach(p_world, p_assembly, p_recorder: RuntimeRecorder) -> void:
 	world = p_world
 	assembly = p_assembly
 	recorder = p_recorder
+	_pid_config_known = false  # the first step after an attach writes the PID configuration it is going to consume
+	if assembly != null and assembly.controls != null:
+		_controls = assembly.controls
+		_controls.mode_changed.connect(_on_mode_changed)
 	if world != null:
 		world.step_observer = self
 
 
 ## Removes the observer from the world (only if it is this probe).
 func detach() -> void:
+	if _controls != null and _controls.mode_changed.is_connected(_on_mode_changed):
+		_controls.mode_changed.disconnect(_on_mode_changed)
+	_controls = null
 	if world != null and world.step_observer == self:
 		world.step_observer = null
 	world = null
@@ -65,12 +99,16 @@ func session_metadata(scene_path: String, prototype_id: String) -> Dictionary:
 	else:
 		meta["simulation"] = null
 		unavailable["simulation"] = "no world attached"
-	# The recorder schema has no controller block (M2.5.4.4 added an optional steering-angle PID test mode that it does not record).
-	meta["controller"] = null
-	unavailable["controller"] = "controller state is not recorded: the M2.5.4.4 steering-angle PID test mode is not part of schema version 1, and steps[].inputs.steering is always the MANUAL steering input, also while the PID owns the steering hinge motor"
+	var controls = assembly.controls if assembly != null else null
+	if controls != null:
+		meta["controller"] = {"steering": _steering_metadata(controls)}
+		_remember_pid_config(controls.pid)  # the session snapshot is the first known configuration: no duplicate event at the first step
+	else:
+		meta["controller"] = null
+		unavailable["controller"] = "no motorcycle controls are attached: the steering mode and PID configuration are not recorded"
 	meta["git_commit"] = null
 	unavailable["git_commit"] = "not supplied: no build information file exists and the repository is not reliably readable at run time"
-	meta["input_semantics"] = "inputs are set once per rendered frame by the scene and consumed at every fixed step of that frame; each step record holds the values apply_forces() consumed in that step"
+	meta["input_semantics"] = "inputs are set once per rendered frame by the scene and consumed at every fixed step of that frame; each step record holds the values apply_forces() consumed in that step; inputs.steering is always the MANUAL steering input (the steering mode of the step, in steering.mode, says whether it was used: it is ignored in disabled and steering_angle)"
 	meta["unavailable"] = unavailable
 	return meta
 
@@ -82,6 +120,7 @@ func on_step_begin(w) -> void:
 	_begin_sim_time = w.simulation_time
 	var controls = assembly.controls if assembly != null else null
 	_begin_apply_count = controls.apply_count if controls != null else 0
+	_emit_pid_config_if_changed()  # a rare event, written before the step record it belongs to and outside the measured interval
 	_begin_usec = Time.get_ticks_usec()  # last statement: the probe's own work above is tiny and precedes the measured interval
 
 
@@ -105,15 +144,106 @@ func _add_controls(record: Dictionary) -> void:
 	if controls == null:
 		record["inputs"] = null
 		record["inputs_applied"] = false
+		record["steering"] = null
 		return
 	var applied: bool = controls.apply_count == _begin_apply_count + 1
 	record["inputs_applied"] = applied
+	record["steering"] = _steering_block(controls) if applied else null  # unknown, never a default Disabled sample
 	if applied:
 		# brake is ONE input that loads both wheels; the front / rear torques are the per-wheel result of that step.
 		record["inputs"] = {"throttle": controls.last_applied_throttle, "brake": controls.last_applied_brake, "steering": controls.last_applied_steering}
 		record["control_torques"] = {"drive": controls.last_drive_torque, "front_brake": controls.last_front_brake_torque, "rear_brake": controls.last_rear_brake_torque}
 	else:
 		record["inputs"] = null
+
+
+## Stable serialized name of a steering mode (the recording's vocabulary; independent of the enum's integer values).
+static func mode_name(mode: int) -> String:
+	match mode:
+		MotorcycleControls.Mode.DISABLED:
+			return "disabled"
+		MotorcycleControls.Mode.MANUAL:
+			return "manual"
+		MotorcycleControls.Mode.STEERING_ANGLE:
+			return "steering_angle"
+	return MODE_INVALID
+
+
+## The steering state the step's apply_forces() consumed (see the header). Reads only the last_applied_* snapshots.
+func _steering_block(controls) -> Dictionary:
+	var mode: int = controls.last_applied_mode
+	var motor: Dictionary
+	if controls.last_applied_motor_enabled:
+		motor = {"enabled": true, "target_speed": RuntimeRecorder.num(controls.last_applied_motor_target_speed), "max_torque": RuntimeRecorder.num(controls.last_applied_motor_max_torque)}
+	else:
+		motor = {"enabled": false, "target_speed": null, "max_torque": null}  # released: the stored 0.0 values are not a command
+	var pid: Variant = null
+	if mode == MotorcycleControls.Mode.STEERING_ANGLE:
+		pid = {"setpoint": RuntimeRecorder.num(controls.last_applied_pid_setpoint), "measurement": RuntimeRecorder.num(controls.last_applied_pid_measurement),
+			"error": RuntimeRecorder.num(controls.last_applied_pid_error), "output": RuntimeRecorder.num(controls.last_applied_pid_output),
+			"unsaturated_output": RuntimeRecorder.num(controls.last_applied_pid_unsaturated_output), "saturation": controls.last_applied_pid_saturation,
+			"valid": controls.last_applied_pid_valid}
+	return {"mode": mode_name(mode), "motor": motor, "pid": pid}
+
+
+## Session metadata of the steering controller: the vocabulary, the mode at the start and the limits / PID configuration that interpret the steps.
+func _steering_metadata(controls) -> Dictionary:
+	var spec = controls.spec
+	return {"modes": MODE_NAMES.duplicate(), "initial_mode": mode_name(controls.mode), "max_steering_rate": RuntimeRecorder.num(spec.max_steering_rate),
+		"max_steering_torque": RuntimeRecorder.num(spec.max_steering_torque),
+		"steering_limit": RuntimeRecorder.num(spec.steering_limit) if spec.steering_limit > 0.0 else null,  # null: no limit configured (0 in the spec)
+		"pid": _pid_config_fields(controls.pid)}
+
+
+static func _pid_config_fields(pid) -> Dictionary:
+	return {"kp": RuntimeRecorder.num(pid.kp), "ki": RuntimeRecorder.num(pid.ki), "kd": RuntimeRecorder.num(pid.kd),
+		"output_min": RuntimeRecorder.num(pid.output_min), "output_max": RuntimeRecorder.num(pid.output_max)}
+
+
+func _remember_pid_config(pid) -> void:
+	_cfg_kp = pid.kp
+	_cfg_ki = pid.ki
+	_cfg_kd = pid.kd
+	_cfg_min = pid.output_min
+	_cfg_max = pid.output_max
+	_pid_config_known = true
+
+
+static func _same_float(a: float, b: float) -> bool:
+	return a == b or (is_nan(a) and is_nan(b))
+
+
+## Writes a steering_pid_config event when the PID gains or output limits differ from the last written ones (or none were written yet). The
+## configuration only matters through the steps that consume it, and it cannot change inside a step, so sampling here at the start of every step
+## captures every change that has an effect, without a per-step record of constant data.
+func _emit_pid_config_if_changed() -> void:
+	if _controls == null or recorder == null or not recorder.is_recording():
+		return
+	var pid = _controls.pid
+	if _pid_config_known and _same_float(pid.kp, _cfg_kp) and _same_float(pid.ki, _cfg_ki) and _same_float(pid.kd, _cfg_kd) \
+			and _same_float(pid.output_min, _cfg_min) and _same_float(pid.output_max, _cfg_max):
+		return
+	_remember_pid_config(pid)
+	var data: Dictionary = _event_position()
+	data.merge(_pid_config_fields(pid))
+	recorder.record_event(EVENT_PID_CONFIG, data)
+
+
+## Where an event sits relative to the step records: `next_step` is the recorder step index of the next step record (the first record that can
+## reflect the event), `sim_step` / `sim_time` the world's counters at that moment.
+func _event_position() -> Dictionary:
+	return {"epoch": epoch, "next_step": recorder.step_count, "sim_step": world.step_count if world != null else null,
+		"sim_time": world.simulation_time if world != null else null}
+
+
+## mode_changed handler (an actual change only; it fires between steps, or at the start of one when a test drives it from the observer).
+func _on_mode_changed(previous_mode: int, new_mode: int) -> void:
+	if recorder == null or not recorder.is_recording():
+		return
+	var data: Dictionary = _event_position()
+	data["previous_mode"] = mode_name(previous_mode)
+	data["new_mode"] = mode_name(new_mode)
+	recorder.record_event(EVENT_MODE_CHANGE, data)
 
 
 func _add_state(record: Dictionary) -> void:

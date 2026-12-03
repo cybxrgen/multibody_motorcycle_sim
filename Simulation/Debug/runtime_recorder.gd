@@ -21,8 +21,13 @@ extends RefCounted
 ## Schema (version SCHEMA_VERSION, JSON Lines, one object per line; all numbers are JSON numbers, vectors are [x, y, z], quaternions [x, y, z, w],
 ## non-finite values are written as null): see Documentation/TESTING.md ("Runtime performance recorder"). Record types: "session" (first line),
 ## "frame", "step", "event", "end" (last line, written by stop()).
+##
+## Schema history: version 1 (M2.5.4.2) had no steering-control state. Version 2 (M2.5.4.5) is ADDITIVE for the telemetry: every version 1 field keeps its
+## name, unit and meaning; the session record's `controller` field (always null in version 1) now holds the controller description, each step record
+## gains a `steering` object (null when the step's controls were not evaluated) and two event kinds (steering_mode_change, steering_pid_config) are
+## written. The recorder itself stays generic: those contents are built by MotorcycleTelemetryProbe.
 
-const SCHEMA_VERSION: int = 1
+const SCHEMA_VERSION: int = 2
 const DEFAULT_LOG_DIR: String = "user://logs"
 const FILE_PREFIX: String = "motorcycle_run_"
 const STATE_IDLE: int = 0
