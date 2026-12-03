@@ -11,11 +11,11 @@ A milestone being listed here is **not** authorization to start it: work begins 
 suspension, tire model and drivetrain. M1 (generic joints, contacts, split-impulse stabilization) is complete and accepted; its history is in Git.
 
 **Current milestone: M2.5.4 — Runtime performance optimization (physics-preserving), in progress.**
-- **Active work: Stage D1 — Interactive phase profiling** (instrumentation only: phase, constraint-class and per-wheel step timers in the interactive JSONL recording, validator support, exact commit in the session metadata; no physics or solver change). Status: implemented; PR #36 is under owner review, and the review corrections for build-commit attribution (Git metadata before the build stamp) and profiling clock / resolution validation are being addressed. D1 is **not accepted** until the owner accepts it. Details: `PROJECT_STATE.md`, `TESTING.md` ("Phase profiling").
-- **Immediate next action after D1 acceptance:** the owner captures at least three comparable interactive profiling recordings (procedure in `TESTING.md`) and provides them. Nothing else starts before that.
+- **Active work: Stage D1 — Interactive phase profiling** (instrumentation only: phase, constraint-class and per-wheel step timers in the interactive JSONL recording, validator support, exact commit in the session metadata; no physics or solver change). Status: implemented, including the review corrections for build-commit attribution (Git metadata before the build stamp) and profiling clock / resolution validation (commit `04c2524738150e7326b01fe0c9e261ea9e6e4965`); PR #36 is awaiting owner review and acceptance. D1 is **not accepted** until the owner accepts it. Details: `PROJECT_STATE.md`, `TESTING.md` ("Phase profiling").
+- **Immediate next action after D1 acceptance:** the owner captures at least three comparable interactive profiling recordings (procedure in `TESTING.md`) and provides them for D2 analysis. Nothing else starts before that.
 - **Remaining Stage D work (pending, not started, not authorized):** D2 bottleneck analysis of the owner's recordings and D3 optimization of what D2 identifies (each change benchmark- and equivalence-gated). No further D sub-stages are defined in the project documentation yet.
 - **Stage E — regression and acceptance:** pending. M2.5.4 as a whole stays in progress until the user accepts it.
-- Completed M2.5.4 stages (A, B, C) and sub-increments (M2.5.4.1 to M2.5.4.5) are recorded in the milestone table below and in Git, not repeated here.
+- Completed M2.5.4 stages (A, B, C) and sub-increments (M2.5.4.1 to M2.5.4.5) are recorded in the milestone table and stage summary below and in Git, not repeated here.
 
 What exists and how it was verified: `PROJECT_STATE.md`.
 
@@ -32,12 +32,12 @@ What exists and how it was verified: `PROJECT_STATE.md`.
 | M2.5.1.2 Toggleable geometry wireframe (presentation only: oriented body boxes and finite-width tyre surfaces, key G), with M2.5.1.2.1 runtime box-dimension refresh | Implemented, accepted and merged (PR #18); explicitly authorized increment, not a physics milestone; its tyre-surface and visual-size box views were replaced in M2.5.2 |
 | M2.5.2 Motorcycle collision geometry and basic controls (oriented-box ground contacts for chassis, steering assembly, fork slider and swingarm through the generic contact; wheels keep tyre contact only; estimated per-part masses; direct throttle / brake / steering inputs replacing the test torque toggles; wireframe of the physical boxes) | Implemented, accepted and merged (PR #19) |
 | M2.5.3 Distributed finite-width tire contact patch (per-wheel patch constraint with compliant sample normal support, aggregate contact state for the existing tyre model, front/rear independence, builder integration, debug view, scene diagnostics) | Complete and accepted by the user. Stages A–D merged (PR #20, #21, #25, #26); Stage E merged (PR #27) |
-| M2.5.4 Runtime performance optimization (profiling baseline, then physics-preserving optimization with a benchmark and equivalence gate per change) | In progress. Stage A (baseline profiling) accepted. Stage B (tire contact-patch optimization, E1 and E2) accepted, PR #28 merged. Stage C (solver iteration optimization) accepted, PR #29 merged. Stage D (integrated optimization): D1 (interactive phase profiling) implemented, PR #36 under owner review, not accepted; D2 and D3 pending. Stage E (regression and acceptance) pending |
+| M2.5.4 Runtime performance optimization (profiling baseline, then physics-preserving optimization with a benchmark and equivalence gate per change) | In progress; stage status in the summary below. Stages A, B and C accepted; Stage D in progress; Stage E pending. Not complete |
 | M2.5.4.1 Steering motor release and free-response correction (neutral steering input releases the hinge motor; focused correction within M2.5.4, not a stage) | Accepted and merged (PR #30) |
 | M2.5.4.2 Interactive runtime performance recorder and JSONL logging (observability increment within M2.5.4, not a stage; no physics change) | Accepted and merged (PR #31, REPORTED by the M2.5.4.3 assignment) |
-| M2.5.4.3 Real-time debug HUD (rendered FPS / frame time), orbit-follow camera and large grid floor (presentation increment within M2.5.4, not a stage; no physics change) | Merged (PR #33; acceptance not recorded here) |
-| M2.5.4.4 Steering test facility: Disabled / Manual / Steering angle modes with a generic PID (temporary experimentation facility within M2.5.4, not a stage; every mode acts only through the existing hinge motor; no physics change) | Accepted and merged (PR #34; merge VERIFIED in Git, acceptance REPORTED by the project owner) |
-| M2.5.4.5 Interactive validation of the diagnostics and control tools (within M2.5.4, not a stage; steering-mode recording and JSONL validator, no physics change) | Accepted and merged (PR #35; merge VERIFIED in Git, acceptance REPORTED by the project owner; the owner's interactive checks are REPORTED, not performed by the agent) |
+| M2.5.4.3 Real-time debug HUD (rendered FPS / frame time), orbit-follow camera and large grid floor (presentation increment within M2.5.4, not a stage; no physics change) | Accepted and merged (PR #33) |
+| M2.5.4.4 Steering test facility: Disabled / Manual / Steering angle modes with a generic PID (temporary experimentation facility within M2.5.4, not a stage; every mode acts only through the existing hinge motor; no physics change) | Accepted and merged (PR #34) |
+| M2.5.4.5 Interactive validation of the diagnostics and control tools (within M2.5.4, not a stage; steering-mode recording and JSONL validator, no physics change) | Accepted and merged (PR #35) |
 | Further tire/rolling interaction (listed earlier as M2.5.4; scope to be defined by the user) | Not started — not authorized |
 | M2.6 Powertrain interaction (engine, clutch, gearbox, final drive) | Not started — not authorized |
 | Integrated M2 validation | Not started — not authorized |
@@ -46,8 +46,8 @@ M2.5.4 stages, in the order the user assigned them:
 - Stage A — baseline profiling: accepted (profiling only, no code change).
 - Stage B — tire contact-patch optimization: accepted, PR #28 merged; E1 and E2 retained; E3 closed without implementation (expected gain within benchmark noise); E4 proposed, not authorized.
 - Stage C — solver iteration optimization (existing `ConstraintRow` processing, solver iteration loops and dispatch; no physics substeps, fixed timestep unchanged): accepted, PR #29 merged (retained: C2 inlined `solve()`, C3 inlined `solve_split()`; rejected: S1).
-- Stage D — integrated optimization: in progress, not accepted. D1 interactive phase profiling: PR #36 under owner review. D2 bottleneck analysis and D3 optimization: pending, not authorized.
-- Stage E — regression and acceptance: pending.
+- Stage D — integrated optimization: in progress. D1 interactive phase profiling: implemented, PR #36 awaiting owner review and acceptance (not accepted). D2 bottleneck analysis and D3 optimization: pending, not authorized.
+- Stage E — regression and acceptance: pending. M2.5.4 is complete only when the user accepts it.
 
 After M2.5.4 the remaining M2 work is the rows after it in the table; their scope is the user's decision. A milestone or stage listed here is **not** authorization to start it:
 work begins only on an explicit user assignment (`AGENTS.md`). M2 stays in progress and is complete only when the user accepts it against the objective above.
