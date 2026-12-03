@@ -32,8 +32,17 @@ extends RefCounted
 ## written when MotorcycleControls emits mode_changed (between steps; it precedes the record of the first step in the new mode, `next_step` is that
 ## record's step index), and `steering_pid_config` {kp 1/s, ki 1/s^2, kd -, output_min / output_max rad/s, next_step, ...} is written at the start of
 ## the first step after attach and whenever the gains or limits differ from the last written values. Everything goes through the recorder's buffer.
+##
+## Phase profiling (M2.5.4 Stage D1, optional; field list, timing semantics and accounting: TESTING.md, "Phase profiling"). When `profiling_enabled` is true at
+## attach() the probe creates a StepProfiler, hands it to the world (and to the two tyre patches with their wheel labels) and writes a `profile` object in every
+## COMPLETED step record (`null` for an aborted step, whose accumulators are partial). The session record states whether profiling is on (`profiling.enabled`) and,
+## when it is, the vocabulary of the profile objects; with profiling off no step record carries a `profile` key and nothing is measured. The setting is fixed for
+## a recording (the scene refuses to change it while recording): it is never switched inside a session. The probe's own step duration then uses the profiler's
+## clock, so the step interval and the phases come from the same readings. Detaching removes the profiler from the world and the patches.
 const RuntimeRecorder = preload("res://Simulation/Debug/runtime_recorder.gd")
 const MotorcycleControls = preload("res://Simulation/Motorcycle/motorcycle_controls.gd")
+const StepProfiler = preload("res://Simulation/Debug/step_profiler.gd")
+const BuildInfo = preload("res://Simulation/Debug/build_info.gd")
 
 const EVENT_MODE_CHANGE: String = "steering_mode_change"
 const EVENT_PID_CONFIG: String = "steering_pid_config"
@@ -43,6 +52,13 @@ const MODE_INVALID: String = "invalid"
 var recorder: RuntimeRecorder = null
 var assembly = null
 var world = null
+## Phase profiling for the NEXT attach() (see the header). Off by default: a recording made without it is exactly the M2.5.4.5 recording plus the
+## `profiling` / `git_commit` session fields.
+var profiling_enabled: bool = false
+## The active profiler (null unless profiling_enabled was true at attach()). Tests read the last step's accumulators from it.
+var profiler = null
+## Project root searched by BuildInfo for the commit (a test seam; the project directory by default).
+var build_root: String = "res://"
 ## Incremented by the scene at every reset; lets the analysis separate simulated worlds inside one recording.
 var epoch: int = 0
 
@@ -74,17 +90,42 @@ func attach(p_world, p_assembly, p_recorder: RuntimeRecorder) -> void:
 		_controls.mode_changed.connect(_on_mode_changed)
 	if world != null:
 		world.step_observer = self
+		if profiling_enabled:
+			profiler = StepProfiler.new()
+			world.profiler = profiler
+			_label_patches(profiler)
 
 
-## Removes the observer from the world (only if it is this probe).
+## Removes the observer (and the profiler) from the world (only if it is this probe's).
 func detach() -> void:
 	if _controls != null and _controls.mode_changed.is_connected(_on_mode_changed):
 		_controls.mode_changed.disconnect(_on_mode_changed)
 	_controls = null
 	if world != null and world.step_observer == self:
 		world.step_observer = null
+	if profiler != null:
+		if world != null and world.profiler == profiler:
+			world.profiler = null
+		_label_patches(null)
+		profiler = null
 	world = null
 	assembly = null
+
+
+## Gives each tyre patch the profiler and its wheel slot (front 0, rear 1), or removes both (null). Only the labelled patches are timed per wheel.
+func _label_patches(p) -> void:
+	if assembly == null:
+		return
+	var patches: Array = [assembly.front_tire_patch, assembly.rear_tire_patch]
+	for i in patches.size():
+		if patches[i] != null:
+			patches[i].profiler = p
+			patches[i].profile_wheel = i if p != null else -1
+
+
+## Clock of the step interval: the profiler's when profiling (the same readings as the phases), the engine's monotonic clock otherwise.
+func _clock_usec() -> int:
+	return profiler.now() if profiler != null else Time.get_ticks_usec()
 
 
 ## Metadata of the simulation for the session record (motorcycle specific, built here so the recorder stays generic).
@@ -106,8 +147,13 @@ func session_metadata(scene_path: String, prototype_id: String) -> Dictionary:
 	else:
 		meta["controller"] = null
 		unavailable["controller"] = "no motorcycle controls are attached: the steering mode and PID configuration are not recorded"
-	meta["git_commit"] = null
-	unavailable["git_commit"] = "not supplied: no build information file exists and the repository is not reliably readable at run time"
+	var build: Dictionary = BuildInfo.read(build_root)
+	meta["git_commit"] = build["commit"]  # the exact HEAD commit of the running source, or null with the reason (never invented; uncommitted changes are not detected)
+	if build["commit"] != null:
+		meta["git_commit_source"] = build["source"]
+	else:
+		unavailable["git_commit"] = build["reason"]
+	meta["profiling"] = StepProfiler.session_description(profiling_enabled)
 	meta["input_semantics"] = "inputs are set once per rendered frame by the scene and consumed at every fixed step of that frame; each step record holds the values apply_forces() consumed in that step; inputs.steering is always the MANUAL steering input (the steering mode of the step, in steering.mode, says whether it was used: it is ignored in disabled and steering_angle)"
 	meta["unavailable"] = unavailable
 	return meta
@@ -121,11 +167,11 @@ func on_step_begin(w) -> void:
 	var controls = assembly.controls if assembly != null else null
 	_begin_apply_count = controls.apply_count if controls != null else 0
 	_emit_pid_config_if_changed()  # a rare event, written before the step record it belongs to and outside the measured interval
-	_begin_usec = Time.get_ticks_usec()  # last statement: the probe's own work above is tiny and precedes the measured interval
+	_begin_usec = _clock_usec()  # last statement: the probe's own work above is tiny and precedes the measured interval
 
 
 func on_step_end(w, completed: bool) -> void:
-	var duration_usec: int = Time.get_ticks_usec() - _begin_usec  # first statement
+	var duration_usec: int = _clock_usec() - _begin_usec  # first statement
 	if recorder == null or not recorder.is_recording():
 		return
 	var record: Dictionary = {"epoch": epoch, "sim_step": _begin_step_count, "sim_time": _begin_sim_time, "dt": w.config.fixed_timestep,
@@ -133,6 +179,9 @@ func on_step_end(w, completed: bool) -> void:
 		"in_frame": _frame_open}
 	if _frame_open:
 		_frame_steps += 1
+	if profiler != null:
+		# the profile of THIS step: the profiler holds exactly the last step's accumulators (it is reset by every begin_step()); an aborted step has none
+		record["profile"] = profiler.build_record(duration_usec) if completed and profiler.step_complete else null
 	if assembly != null:
 		_add_controls(record)
 		_add_state(record)

@@ -17,6 +17,9 @@ Run `--import` once after a fresh checkout (`.godot/` is git-ignored). If no God
 | Full automated suite | `godot --headless --path . --script res://Tests/run_tests.gd` |
 | Suite with a report file | `godot --headless --path . --script res://Tests/run_tests.gd -- --report=/tmp/report.txt` |
 | Headless scene smoke run | `godot --headless --path . res://Scenes/simulation_test.tscn --quit-after 240` and the same for `res://Scenes/main.tscn` and `res://Scenes/motorcycle_test.tscn` (long run: add `--fixed-fps 60 --quit-after 9000`) |
+| Instrumentation overhead benchmark (M2.5.4 D1) | `godot --headless --path . --script res://Tools/profile_overhead_benchmark.gd -- --steps=2000 --warmup=300 --reps=7` |
+| Validate a recording (also the phase-profiling fields) | `godot --headless --path . --script res://Tools/validate_steering_jsonl.gd -- <file.jsonl>` (exit 0 = PASS) |
+| Stamp the commit into a tree without `.git` | `Tools/write_build_info.sh` (from a checkout that has git), then copy `build_info.json` next to `project.godot` |
 | Visual inspection | `godot --path .` on a machine with a graphical display |
 
 Suite exit code: 0 all passed, 1 failures, 3 no tests found. The report lists passed / failed / skipped tests.
@@ -165,6 +168,52 @@ Interactive runs of `Scenes/motorcycle_test.tscn` can be recorded to JSON Lines 
 - **Tests:** `test_runtime_recorder.gd` (serialization, lifecycle, unique files, failure containment, bounded buffer; synthetic records) and `test_runtime_recorder_integration.gd` (real fixed steps: multi-step frame, per-step index/time/inputs, inputs overwritten between consumption and recording via a test wrapper, with a negative-control probe that reads the live controls, pause, manual step, aborted step, bit-identical simulation with the recorder, scene start/stop/pause/reset/exit). Write-failure tests use an injected clock and a counting writer (no sleeping) and assert the number and timing of write attempts. They write only to private `user://test_recorder_*` directories and remove them. Run with the full suite (the runner has no file filter). M2.5.4.5: `test_steering_state_recording.gd` (the real controls -> probe -> recorder -> file path read back line by line: mode names and the explicit `invalid`, `null` for unevaluated controls, released / zero-speed / nonzero motor, PID values against independent recorded quantities, all-mode transitions and their ordering, no event for a repeated or refused selection, reset continuity, small flush threshold so events cross several flushes, unchanged version 1 fields, bit-identical simulation with a healthy and with a FAILED recorder, and the consumed-state test with a live-reading negative-control probe) and `test_steering_jsonl_validator.gd` (the three fixtures, one in-memory corruption per error code, the torque-cap rejection in Manual and Steering angle with its tolerance boundary, an enabled zero-speed motor and released motors, edge cases, and the command line's exit statuses through a second Godot process; skipped, not failed, if the host is not a Godot executable). The failure tests of `test_runtime_recorder.gd` are unchanged and still run. Regression sensitivity (record of the method, not results): removing the `mode_changed` emission, serializing a released motor as zeros, freezing the consumed-mode snapshot and emitting the PID object in every mode each make several of these tests fail.
 - **Interactive vs headless.** Headless runs of the recorder measure script and physics cost only; interactive rendered-frame behaviour needs a display (verification level 3).
 
+## Phase profiling (M2.5.4 Stage D1)
+
+Instrumentation only: it adds phase timers to the recorder and changes no physics. `SimWorld.profiler` (default `null`) is a `StepProfiler` (`Simulation/Debug/step_profiler.gd`); with `null` every instrumented site costs one null check and the solver runs its original code. With a profiler the solver runs `_solve_profiled()`, which makes the same calls in the same order (test: identical call logs, and a 120-step profiled run is bit-identical to an unprofiled one in every body field, split velocity and carried impulse).
+
+**Clock and unit.** `Time.get_ticks_usec()` (monotonic), integer microseconds (`us`), resolution 1 us. No wall-clock time. A segment can be off by up to 1 us; consecutive segments share their boundary reading, so chains sum exactly.
+
+**Step phases (exclusive, contiguous; global; one step).** `capture_state` (previous-state capture), `forces` (gravity + force providers incl. the motorcycle controls), `integrate_velocities` (+ validity check), `solver_prepare` (every enabled constraint's `prepare()`: includes the tyre patch sampling and row building), `solver_physical` (all physical iterations), `solver_split_setup` (split-velocity clearing), `solver_split` (all split iterations), `solver_finish`, `post_solve` (validation, position integration, publication). Accounting: `core_us = sum(phases_us)` exactly. `total_us` is the probe's observer interval (the same two readings as `duration_ms`, so `total_us == duration_ms x 1000`); `unclassified_us = total_us - core_us >= 0` is what the observer interval contains outside the core (observer callbacks, call overhead). Nothing is double counted: phases never overlap.
+
+**Per-class times (global; one step; aggregate over all iterations of the stage).** `classes.<name>` with `constraints`, `rows` and `prepare_us` / `physical_us` / `split_us` / `finish_us`. Classes: `hinge`, `prismatic`, `ball_joint`, `tire_patch_front`, `tire_patch_rear`, `tire_patch_other`, `box_contact`, `wheel_contact`, `contact_other`, `other`; only classes present in the step appear. Boundaries: the active list is cut into contiguous same-class runs in registration order; the clock is read once per run per iteration, so a class time is the sum of its runs INCLUDING loop bookkeeping between calls. For each stage the class times add up exactly to the phase time (`prepare` -> `solver_prepare`, `physical` -> `solver_physical`, `split` -> `solver_split`, `finish` -> `solver_finish`). A class interleaved with others (hinge, box, hinge) is attributed per run, never merged or reordered. This is inclusive of everything the class's constraints do.
+
+**Tyre contact patch (per wheel; one step; NESTED inside that wheel's class time, never added to the phases).** `tire.front` / `tire.rear`: `active_rows` (rows when the contact is active) and
+- prepare (inside the class `prepare_us`): `sampling_us` (from the frame capture to the sampler's return), `row_build_us` (sampler return to the end of row updating: candidate -> row construction), `row_prepare_us` (row prepare + warm start), `tire_prepare_us` (tyre frame capture + the tyre response's warm start);
+- physical (inside the class `physical_us`, summed over iterations): `normal_rows_us` (normal support rows), `aggregate_us` (aggregate contact-state update, `_update_aggregate`), `tangential_us` (the remainder of the tyre response: slip, friction, rolling resistance).
+Sub-phase sums are `<=` their class time (the remainder is the dispatch between them); the validator checks this. Front/rear follow the label the probe gives each patch, not the registration order.
+
+**Counters.** `solver.constraints`, `solver.rows`, `solver.physical_iterations`, `solver.split_iterations` (equal to the session's `solver_iterations`), per-class `constraints` / `rows`, per-wheel `active_rows`. All are already available values; nothing is computed for profiling.
+
+**Not measured (limitations).** Time inside one constraint's rows is not split further (no per-row timing, by design). Per-iteration records do not exist (aggregates only). Timer reads cost time themselves: they are inside the measured values (see overhead). `unclassified_us` includes the observer's own bookkeeping. Rendering, script and frame time outside the step are in the frame records, not in the profile.
+
+**JSONL schema.** Additive over schema version 2 (`schema_version` stays 2). Session record: `profiling` = `{"enabled": false}` or `{"enabled": true, "schema": 1, "clock", "unit": "us", "resolution_us", "phases", "classes", "stages", "tire_fields", "wheels"}`; plus `git_commit` (exact HEAD hash, or `null` with `unavailable.git_commit` saying why) and `git_commit_source` (`git_head` | `build_info.json`). Step record: `profile` (object; `null` for an aborted step; ABSENT when profiling is off, and absent in recordings made before D1). The profiling state is fixed for a recording (F4 is refused while recording), so no mid-session transition exists.
+
+**Commit identification.** `Simulation/Debug/build_info.gd` reads `build_info.json` (launch-time stamp, if valid) and otherwise `.git/HEAD` (loose ref, `packed-refs`, detached HEAD, linked worktrees); it spawns no process. Never invented; uncommitted modifications are not detected (a dirty tree reports its HEAD).
+
+**Validator** (`steering_jsonl_validator.gd`, section 12 of its header). Version-2 recordings made before D1 validate unchanged ("legacy"). Codes: `PROFILING_SESSION_INVALID`, `PROFILE_MISSING`, `PROFILE_UNEXPECTED`, `PROFILE_FIELD_INVALID` (non-integer, negative, non-finite, missing or unknown fields), `PROFILE_ACCOUNTING` (phases vs `core_us`, `total_us` vs `duration_ms`, class stage sums, counts, tyre nesting), `PROFILE_COUNTER_MISMATCH` (iterations vs the session). Malformed data produces error lines, never a crash. The report prints the git commit and the profiling state.
+
+**Tests.** `Tests/test_step_profiler.gd` (accumulators, reset, partition and class accounting with a manual clock, class runs and call order, step association, aborted steps, tyre sub-phases with a tick clock, wheel attribution, counters, bit identity) and `Tests/test_profiling_recording.gd` (serialization, disabled profiling, legacy v2, 23 malformed-profile mutations, session description errors, aborted-step rule, commit identification). No test asserts a machine-dependent duration.
+
+**Owner procedure (interactive recordings for D2).** Keep identical between the three runs: this commit, the Godot binary and the debug build, 1920 x 1080, VSync on, renderer, 120 Hz physics, 20 solver iterations, max steps per frame, no other heavy program running, the same scene and the same scripted scenario.
+1. Launch `Scenes/motorcycle_test.tscn` from this checkout (or stamp `build_info.json` first if the tree has no `.git`).
+2. Press **F4** once (the label shows `ARMED for the next recording`), then **F9** to start; the label shows `ON (this recording)`.
+3. Run the same scenario each time (suggestion: hold W for 20 s, steer A for 5 s then D for 5 s, release) and press **F10**. Do not change F4 or any setting while recording.
+4. Repeat for at least three recordings (restart the application between them).
+5. Validate each: `godot --headless --path . --script res://Tools/validate_steering_jsonl.gd -- <file>` (PASS expected; the report shows the commit and `phase profiling: enabled`).
+6. Provide the `.jsonl` files (under `user://logs/`) for the D2 analysis. Do not analyse or optimize in D1.
+
+**Instrumentation overhead (measured).** `Tools/profile_overhead_benchmark.gd`, 2000 steps after 300 warm-up steps, 7 repetitions with rotated configuration order, production prototype with patches, throttle 0.4, steering 0.1, 20 iterations. Agent sandbox (Linux, 2 vCPU Intel Xeon @ 2.1 GHz, shared VM, headless, Godot 4.7.2 debug build): NOT the owner's machine and noisy (spread 10-14 %).
+
+| Configuration | median us/step | min | max | spread | ratio to off |
+|---|---|---|---|---|---|
+| off (no probe, no profiler) | 4918 | 4592 | 5191 | 12.2 % | 1.000 |
+| timers (profiler, no recorder) | 5142 | 4834 | 5548 | 13.9 % | 1.046 (+224 us) |
+| recorded (probe + profiling + JSONL file) | 5214 | 5015 | 5532 | 9.9 % | 1.060 (+296 us) |
+| recnoprof (probe + recorder, no profiling; the M2.5.4.5 recording) | 4816 | 4549 | 5109 | 11.6 % | 0.979 (within noise) |
+
+Reading: the phase timers cost roughly 5 % of a step and the full profiled recording roughly 6 %, i.e. the effect is of the same order as the run-to-run spread, so treat it as "about 5-6 %, not negligible, not measured more finely than that". A first version that tested the class on every call measured about +14 % and was reduced to one clock read per class run (the figures above are the reduced version). Owner-machine overhead is not measured; the owner's step durations include these ~5-6 % when profiling is on. With profiling off the step is unchanged apart from null checks (the `off` row is the baseline of the same binary).
+
 ## Key bindings (`Scenes/motorcycle_test.tscn`)
 | Key / input | Action | Since |
 |---|---|---|
@@ -174,6 +223,7 @@ Interactive runs of `Scenes/motorcycle_test.tscn` can be recorded to JSON Lines 
 | L, C, J | local axes, COM markers, anchors | earlier |
 | G, P | collision-box and tyre wireframe, contact-patch samples | M2.5.1.2, M2.5.3 |
 | F9, F10 | start / stop the runtime performance recording | M2.5.4.2 |
+| **F4** | arm / disarm PHASE PROFILING for the next recording (refused while recording; the label shows `off` / `ARMED for the next recording` / `ON (this recording)`) | M2.5.4 D1 |
 | **F1**, **F2** | show/hide ALL diagnostics (HUD panel and telemetry text; hidden by default), compact/expanded for both (only while shown) | M2.5.4.3 |
 | **F3** | open / close the steering test panel (mode: Disabled / Manual / Steering angle; sliders for the steering-angle setpoint and Kp / Ki / Kd; reset; readouts of the mode and the hinge motor; mouse operated). A TEMPORARY test facility: the keys A/D steer in Manual only | M2.5.4.4 |
 | **Home** | reset the orbit-follow camera to its default yaw, pitch and distance | M2.5.4.3 |

@@ -27,11 +27,21 @@ extends RefCounted
 ##     TRANSITION_PREVIOUS_MISMATCH, TRANSITION_ORDER, MODE_CHANGE_UNRECORDED]; steering_pid_config events: finite values, min < max, ordered the same way
 ##     [PID_CONFIG_INVALID, TRANSITION_ORDER]
 ## 11. a summary states whether the recording contains enough information to associate each telemetry sample with its mode (`attribution_complete`).
+## 12. PHASE PROFILING (M2.5.4 Stage D1; ADDITIVE over schema version 2, nothing above changes). The session record's `profiling` object says whether the
+##     step records carry a `profile`: absent = a recording made before D1 ("legacy": no profile keys are expected, every earlier check applies unchanged),
+##     {enabled: false} = profiling was off, {enabled: true, schema: 1, unit: "us", ...} = every COMPLETED step has a `profile` object and every aborted step
+##     has `profile: null` [PROFILING_SESSION_INVALID, PROFILE_MISSING, PROFILE_UNEXPECTED]. A profile must have finite non-negative integer microsecond
+##     fields, exactly the nine phases of the session vocabulary, and consistent accounting: the phases add up to `core_us`, `total_us >= core_us` with
+##     `unclassified_us = total_us - core_us`, `total_us` equal to the step's `duration_ms` (x 1000), the solver iteration counters equal the session's
+##     `simulation.solver_iterations`, class constraint / row counts add up to the solver's, the class times of each solver stage add up to that stage's phase,
+##     and the nested tyre sub-phases do not exceed the class time of their wheel's patch [PROFILE_FIELD_INVALID, PROFILE_ACCOUNTING, PROFILE_COUNTER_MISMATCH].
 ##
 ## WHAT IT CANNOT ESTABLISH: that the file is a real interactive recording rather than an equally consistent fabricated one; that the recorded numbers
 ## are physically right (it checks representation, ordering and internal consistency, not the dynamics); that the hinge motor really did what the
 ## record says (the record is the only evidence); anything about records lost before writing except what the end record's counters state; or that the
 ## simulation behaved well (no performance or playability judgement).
+
+const StepProfiler = preload("res://Simulation/Debug/step_profiler.gd")
 
 const SUPPORTED_SCHEMA: int = 2
 const MODES: Array = ["disabled", "manual", "steering_angle"]
@@ -51,6 +61,8 @@ var _config_known: bool = false
 var _pid_limits: Variant = null
 var _last_step: int = -1
 var _last_t: float = -1.0
+var _profiling: String = "legacy"  # "legacy" (no profiling object), "off", "on", or "invalid" (the profiling object is unusable: no step is judged)
+var _solver_iterations: Variant = null  # the session's simulation.solver_iterations
 
 
 ## Validates a recording file, reading it line by line. A file that cannot be opened is reported as one FILE_UNREADABLE error.
@@ -90,6 +102,8 @@ static func format_report(report: Dictionary) -> String:
 	out.append("steering modes seen (samples per mode): %s" % JSON.stringify(report.modes_seen))
 	out.append("samples without steering state (controls not evaluated): %d" % report.samples_without_steering_state)
 	out.append("attribution complete (every sample has a recorded mode): %s" % ("yes" if report.attribution_complete else "no"))
+	out.append("git commit: %s" % (str(report.git_commit) if report.git_commit != null else "not recorded"))
+	out.append("phase profiling: %s   profiled steps: %d   aborted steps without a profile: %d" % [report.profiling, report.profiled_steps, report.unprofiled_aborted_steps])
 	out.append("errors: %d   warnings: %d" % [report.error_count, report.warning_count])
 	for e in report.errors:
 		out.append("  ERROR line %d [%s] %s" % [e.line, e.code, e.message])
@@ -103,6 +117,7 @@ static func format_report(report: Dictionary) -> String:
 func _begin() -> void:
 	_report = {"ok": false, "lines": 0, "schema_version": null, "record_types": {}, "event_kinds": {}, "telemetry_samples": 0, "mode_transitions": 0,
 		"pid_config_events": 0, "modes_seen": {}, "samples_with_mode": 0, "samples_without_steering_state": 0, "attribution_complete": false,
+		"profiling": "legacy", "profiled_steps": 0, "unprofiled_aborted_steps": 0, "git_commit": null,
 		"error_count": 0, "warning_count": 0, "errors": [], "warnings": []}
 	_line = 0
 	_session_seen = false
@@ -115,6 +130,8 @@ func _begin() -> void:
 	_pid_limits = null
 	_last_step = -1
 	_last_t = -1.0
+	_profiling = "legacy"
+	_solver_iterations = null
 
 
 func _finish() -> Dictionary:
@@ -199,6 +216,13 @@ func _session(number: int, rec: Dictionary) -> void:
 		_semantic = false
 		_error(number, "UNSUPPORTED_SCHEMA", "schema_version is %s; only version %d recordings carry the steering state, so no sample can be attributed to a steering mode" % [str(version), SUPPORTED_SCHEMA])
 		return
+	_session_profiling(number, rec)
+	var commit: Variant = rec.get("git_commit")
+	if commit is String and commit != "":
+		_report.git_commit = commit
+	var simulation: Variant = rec.get("simulation")
+	if simulation is Dictionary and _is_index(simulation.get("solver_iterations")):
+		_solver_iterations = int(simulation.solver_iterations)
 	var controller: Variant = rec.get("controller")
 	var steering: Variant = controller.get("steering") if controller is Dictionary else null
 	if not (steering is Dictionary):
@@ -246,6 +270,7 @@ func _step(number: int, rec: Dictionary) -> void:
 		_last_step += 1
 	if not _semantic:
 		return
+	_check_profile(number, rec)
 	if not rec.has("steering"):
 		_error(number, "STEERING_KEY_MISSING", "the step record has no `steering` key (schema %d writes it in every step record)" % SUPPORTED_SCHEMA)
 		return
@@ -387,3 +412,213 @@ func _pid_config(number: int, rec: Dictionary) -> void:
 		return
 	_config_known = true
 	_pid_limits = [float(rec.output_min), float(rec.output_max)]
+
+
+# --- phase profiling (M2.5.4 Stage D1) ---
+
+func _session_profiling(number: int, rec: Dictionary) -> void:
+	if not rec.has("profiling"):
+		_profiling = "legacy"
+		return
+	var profiling: Variant = rec.profiling
+	if not (profiling is Dictionary) or not (profiling.get("enabled") is bool):
+		_error(number, "PROFILING_SESSION_INVALID", "`profiling` must be an object with a boolean `enabled`")
+		_profiling = "invalid"
+		_report.profiling = "invalid"
+		return
+	if not profiling.enabled:
+		_profiling = "off"
+		_report.profiling = "disabled"
+		return
+	var problems: PackedStringArray = PackedStringArray()
+	if profiling.get("schema") != StepProfiler.PROFILE_SCHEMA:
+		problems.append("schema is %s, only %d is supported" % [JSON.stringify(profiling.get("schema")), StepProfiler.PROFILE_SCHEMA])
+	if profiling.get("unit") != "us":
+		problems.append("unit is %s, expected \"us\"" % JSON.stringify(profiling.get("unit")))
+	for key in ["phases", "classes", "stages", "tire_fields", "wheels"]:
+		var expected: Array = {"phases": StepProfiler.PHASE_NAMES, "classes": StepProfiler.CLASS_NAMES, "stages": StepProfiler.STAGE_NAMES,
+				"tire_fields": StepProfiler.TIRE_FIELD_NAMES, "wheels": StepProfiler.WHEEL_NAMES}[key]
+		if JSON.stringify(profiling.get(key)) != JSON.stringify(expected):
+			problems.append("%s is %s, expected %s" % [key, JSON.stringify(profiling.get(key)), JSON.stringify(expected)])
+	if not problems.is_empty():
+		_error(number, "PROFILING_SESSION_INVALID", "profiling is enabled but its description is unusable: " + "; ".join(problems))
+		_profiling = "invalid"
+		_report.profiling = "invalid"
+		return
+	_profiling = "on"
+	_report.profiling = "enabled"
+
+
+func _check_profile(number: int, rec: Dictionary) -> void:
+	if _profiling == "invalid":
+		return
+	if _profiling != "on":
+		if rec.has("profile"):
+			_error(number, "PROFILE_UNEXPECTED", "the step has a `profile` although the session record %s phase profiling (it would present timing that was never measured)" % ("does not describe" if _profiling == "legacy" else "says it is off for"))
+		return
+	var completed: bool = rec.get("completed") == true
+	if not rec.has("profile"):
+		_error(number, "PROFILE_MISSING", "profiling is enabled but the step record has no `profile` key")
+		return
+	var profile: Variant = rec.profile
+	if profile == null:
+		if completed:
+			_error(number, "PROFILE_MISSING", "a completed step has `profile: null` (only an aborted step may have none)")
+		else:
+			_report.unprofiled_aborted_steps += 1
+		return
+	if not completed:
+		_error(number, "PROFILE_UNEXPECTED", "an aborted step carries a profile (its accumulators are partial; it must be null)")
+	if not (profile is Dictionary):
+		_error(number, "PROFILE_FIELD_INVALID", "`profile` is neither null nor an object")
+		return
+	_report.profiled_steps += 1
+	var total: int = _prof_int(number, profile, "total_us", "profile")
+	var core: int = _prof_int(number, profile, "core_us", "profile")
+	var unclassified: int = _prof_int(number, profile, "unclassified_us", "profile")
+	var phases: Dictionary = _prof_phases(number, profile)
+	var phase_sum: int = 0
+	var phases_ok: bool = not phases.is_empty()
+	for name in phases:
+		phase_sum += int(phases[name])
+	if phases_ok and core >= 0 and phase_sum != core:
+		_error(number, "PROFILE_ACCOUNTING", "the phases add up to %d us but core_us is %d us" % [phase_sum, core])
+	if total >= 0 and core >= 0:
+		if total < core:
+			_error(number, "PROFILE_ACCOUNTING", "total_us (%d) is smaller than core_us (%d): the step interval cannot be shorter than its core" % [total, core])
+		elif unclassified >= 0 and unclassified != total - core:
+			_error(number, "PROFILE_ACCOUNTING", "unclassified_us is %d but total_us - core_us is %d" % [unclassified, total - core])
+		var duration: Variant = rec.get("duration_ms")
+		if _is_number(duration) and absf(float(duration) * 1000.0 - float(total)) > 1.0e-6 * maxf(1.0, float(total)):
+			_error(number, "PROFILE_ACCOUNTING", "total_us (%d) does not equal duration_ms x 1000 (%s)" % [total, str(float(duration) * 1000.0)])
+	var solver: Variant = profile.get("solver")
+	var constraints: int = -1
+	var rows: int = -1
+	if solver is Dictionary:
+		constraints = _prof_int(number, solver, "constraints", "profile.solver")
+		rows = _prof_int(number, solver, "rows", "profile.solver")
+		var physical: int = _prof_int(number, solver, "physical_iterations", "profile.solver")
+		var split: int = _prof_int(number, solver, "split_iterations", "profile.solver")
+		if _solver_iterations != null and completed:
+			if physical >= 0 and physical != _solver_iterations:
+				_error(number, "PROFILE_COUNTER_MISMATCH", "physical_iterations is %d but the session's solver_iterations is %d" % [physical, _solver_iterations])
+			if split >= 0 and split != _solver_iterations:
+				_error(number, "PROFILE_COUNTER_MISMATCH", "split_iterations is %d but the session's solver_iterations is %d" % [split, _solver_iterations])
+	else:
+		_error(number, "PROFILE_FIELD_INVALID", "profile.solver is missing or not an object")
+	var class_sums: Dictionary = _prof_classes(number, profile, phases, constraints, rows)
+	_prof_tire(number, profile, class_sums)
+
+
+## A finite, non-negative integer field; -1 (after reporting) when it is not.
+func _prof_int(number: int, container: Dictionary, key: String, path: String) -> int:
+	var value: Variant = container.get(key)
+	if not _is_index(value):
+		_error(number, "PROFILE_FIELD_INVALID", "%s.%s is %s, not a finite non-negative integer" % [path, key, JSON.stringify(value)])
+		return -1
+	return int(value)
+
+
+## The nine phases as {name: us}, or {} (after reporting) when the object is missing, incomplete, has an extra key or an invalid value.
+func _prof_phases(number: int, profile: Dictionary) -> Dictionary:
+	var phases: Variant = profile.get("phases_us")
+	if not (phases is Dictionary):
+		_error(number, "PROFILE_FIELD_INVALID", "profile.phases_us is missing or not an object")
+		return {}
+	var out: Dictionary = {}
+	var ok: bool = true
+	for name in StepProfiler.PHASE_NAMES:
+		var value: int = _prof_int(number, phases, name, "profile.phases_us")
+		if value < 0:
+			ok = false
+		out[name] = value
+	for key in phases:
+		if not StepProfiler.PHASE_NAMES.has(key):
+			_error(number, "PROFILE_FIELD_INVALID", "profile.phases_us has an unknown phase `%s`" % str(key))
+			ok = false
+	return out if ok else {}
+
+
+## Checks every present class; returns {class name: its entry} (valid entries only) for the cross-checks of the tyre block.
+func _prof_classes(number: int, profile: Dictionary, phases: Dictionary, constraints: int, rows: int) -> Dictionary:
+	var classes: Variant = profile.get("classes")
+	var valid: Dictionary = {}
+	if not (classes is Dictionary):
+		_error(number, "PROFILE_FIELD_INVALID", "profile.classes is missing or not an object")
+		return valid
+	var sum_constraints: int = 0
+	var sum_rows: int = 0
+	var stage_sums: Dictionary = {}
+	for stage in StepProfiler.STAGE_NAMES:
+		stage_sums[stage] = 0
+	var all_ok: bool = true
+	for name in classes:
+		var entry: Variant = classes[name]
+		if not StepProfiler.CLASS_NAMES.has(name) or not (entry is Dictionary):
+			_error(number, "PROFILE_FIELD_INVALID", "profile.classes has an unknown class or a non-object entry: `%s`" % str(name))
+			all_ok = false
+			continue
+		var path: String = "profile.classes." + str(name)
+		var n: int = _prof_int(number, entry, "constraints", path)
+		var r: int = _prof_int(number, entry, "rows", path)
+		var entry_ok: bool = n >= 0 and r >= 0
+		for stage in StepProfiler.STAGE_NAMES:
+			var us: int = _prof_int(number, entry, stage + "_us", path)
+			if us < 0:
+				entry_ok = false
+			else:
+				stage_sums[stage] += us
+		if entry_ok:
+			sum_constraints += n
+			sum_rows += r
+			valid[name] = entry
+		else:
+			all_ok = false
+	if not all_ok:
+		return valid
+	if constraints >= 0 and sum_constraints != constraints:
+		_error(number, "PROFILE_ACCOUNTING", "the class constraint counts add up to %d but solver.constraints is %d" % [sum_constraints, constraints])
+	if rows >= 0 and sum_rows != rows:
+		_error(number, "PROFILE_ACCOUNTING", "the class row counts add up to %d but solver.rows is %d" % [sum_rows, rows])
+	if not phases.is_empty() and sum_constraints > 0:
+		for stage in StepProfiler.STAGE_NAMES:
+			var phase_name: String = "solver_" + stage
+			if int(stage_sums[stage]) != int(phases[phase_name]):
+				_error(number, "PROFILE_ACCOUNTING", "the class %s times add up to %d us but phases_us.%s is %d us" % [stage, stage_sums[stage], phase_name, phases[phase_name]])
+	return valid
+
+
+func _prof_tire(number: int, profile: Dictionary, classes: Dictionary) -> void:
+	var tire: Variant = profile.get("tire")
+	if not (tire is Dictionary):
+		_error(number, "PROFILE_FIELD_INVALID", "profile.tire is missing or not an object")
+		return
+	for wheel in tire:
+		var entry: Variant = tire[wheel]
+		if not StepProfiler.WHEEL_NAMES.has(wheel) or not (entry is Dictionary):
+			_error(number, "PROFILE_FIELD_INVALID", "profile.tire has an unknown wheel or a non-object entry: `%s`" % str(wheel))
+			continue
+		var path: String = "profile.tire." + str(wheel)
+		var active: int = _prof_int(number, entry, "active_rows", path)
+		var values: Dictionary = {}
+		var ok: bool = active >= 0
+		for field in StepProfiler.TIRE_FIELD_NAMES:
+			var us: int = _prof_int(number, entry, field + "_us", path)
+			if us < 0:
+				ok = false
+			values[field] = us
+		if not ok:
+			continue
+		var class_name_: String = "tire_patch_" + str(wheel)
+		if not classes.has(class_name_):
+			_error(number, "PROFILE_ACCOUNTING", "%s has timings but the step has no %s constraint class entry" % [path, class_name_])
+			continue
+		var cls: Dictionary = classes[class_name_]
+		var prepare_nested: int = int(values.sampling) + int(values.row_build) + int(values.row_prepare) + int(values.tire_prepare)
+		var physical_nested: int = int(values.normal_rows) + int(values.aggregate) + int(values.tangential)
+		if prepare_nested > int(cls.prepare_us):
+			_error(number, "PROFILE_ACCOUNTING", "%s prepare sub-phases add up to %d us, more than the %s prepare time %d us they are nested in" % [path, prepare_nested, class_name_, cls.prepare_us])
+		if physical_nested > int(cls.physical_us):
+			_error(number, "PROFILE_ACCOUNTING", "%s physical sub-phases add up to %d us, more than the %s physical time %d us they are nested in" % [path, physical_nested, class_name_, cls.physical_us])
+		if active > int(cls.rows):
+			_error(number, "PROFILE_ACCOUNTING", "%s.active_rows (%d) exceeds the %s row count (%d)" % [path, active, class_name_, cls.rows])

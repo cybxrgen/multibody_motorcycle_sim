@@ -37,6 +37,7 @@ extends Node3D
 ## the normal load (last step's normal impulse / dt, read-only), the tyre slips (patched wheel: at the patch's centre of pressure, only while the aggregate contact is valid; otherwise "slip n/a"), the longitudinal and lateral tyre force, the
 ## friction-ellipse utilisation and the rolling-resistance moment, and the number of active box-ground corner contacts per body.
 ## Keys: W/Up throttle, S/Down brake, A/Left steer left, D/Right steer right, Space pause/resume, N single step (paused), R reset,
+## F4 arms / disarms PHASE PROFILING for the next recording (M2.5.4 Stage D1; refused while a recording is active; the recording's session record states the choice),
 ## L local axes, C COM markers, J anchors, F9 start / F10 stop the runtime performance recording (M2.5.4.2, JSON Lines under user://logs/; a
 ## status line is added to the label; observability only, no physics effect), G wireframe (off by default): the PHYSICAL collision boxes (the same MotorcycleCollisionBox objects that generate the
 ## box-ground contacts) in white, plus the finite-width tyre surfaces (front green, rear violet; geometry only, no wheel box), P contact-patch samples (candidates dim, active bright; read-only), F1 show/hide ALL diagnostics (the HUD panel with rendered FPS and frame time AND the detailed telemetry text; hidden by default, only the compact help line stays), F2 HUD compact/expanded (only while the diagnostics are shown),
@@ -230,8 +231,8 @@ func _process(delta: float) -> void:
 	if pid_panel.is_open():
 		pid_panel.refresh()
 	# Compact help / status label: always visible (essential controls and the recorder status only).
-	_label.text = "%s  [W/Up] throttle  [S/Down] brake  [A/Left] steer left  [D/Right] steer right  [Space] pause/resume  [N] step (paused)  [R] reset\n[L] local axes  [C] COM  [J] anchors  [G] collision-box + tyre wireframe: %s  [P] contact-patch samples: %s\n[F9] start recording  [F10] stop recording  -  %s\n[F1] diagnostics (HUD panel and telemetry text): %s  [F2] HUD compact/expanded  [F3] PID panel: %s  [Home] reset camera  mouse drag orbit, wheel zoom (camera follows the chassis)" % [
-		"PAUSED" if paused else "running", "ON" if wireframe.enabled else "off", "ON" if patch_view.enabled else "off", recorder.status_text(),
+	_label.text = "%s  [W/Up] throttle  [S/Down] brake  [A/Left] steer left  [D/Right] steer right  [Space] pause/resume  [N] step (paused)  [R] reset\n[L] local axes  [C] COM  [J] anchors  [G] collision-box + tyre wireframe: %s  [P] contact-patch samples: %s\n[F9] start recording  [F10] stop recording  [F4] phase profiling: %s  -  %s\n[F1] diagnostics (HUD panel and telemetry text): %s  [F2] HUD compact/expanded  [F3] PID panel: %s  [Home] reset camera  mouse drag orbit, wheel zoom (camera follows the chassis)" % [
+		"PAUSED" if paused else "running", "ON" if wireframe.enabled else "off", "ON" if patch_view.enabled else "off", _profiling_status(), recorder.status_text(),
 		"ON" if hud.hud_visible else "off", "open" if pid_panel.is_open() else "closed"]
 	# Telemetry text: shown and built only while the diagnostics are enabled (F1), compact or expanded (F2) exactly like the HUD panel.
 	_diag_label.visible = hud.hud_visible
@@ -390,6 +391,22 @@ func start_recording() -> bool:
 	return true
 
 
+## Arms / disarms phase profiling for the NEXT recording (M2.5.4 Stage D1). Returns true when the setting changed. Refused (false) while a recording is active:
+## the profiling state of a session is fixed by its session record and never switched inside it.
+func toggle_profiling() -> bool:
+	if recorder.is_recording():
+		return false
+	telemetry.profiling_enabled = not telemetry.profiling_enabled
+	return true
+
+
+## Label text of the profiling state: what the next recording will use, or what the active one uses.
+func _profiling_status() -> String:
+	if recorder.is_recording():
+		return "ON (this recording)" if telemetry.profiler != null else "off (this recording)"
+	return "ARMED for the next recording" if telemetry.profiling_enabled else "off"
+
+
 ## Stops the active recording (harmless when none is active): the observer is detached first, then the file is flushed and closed.
 func stop_recording() -> bool:
 	telemetry.detach()
@@ -415,6 +432,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				start_recording()
 			KEY_F10:
 				stop_recording()
+			KEY_F4:
+				toggle_profiling()
 			KEY_F1:
 				hud.toggle()
 				_diag_label.visible = hud.hud_visible  # one state for the HUD panel and the telemetry text

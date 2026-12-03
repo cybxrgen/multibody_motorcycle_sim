@@ -6,19 +6,21 @@
 Labels: **VERIFIED** (confirmed by inspection/execution), **REPORTED** (stated by an earlier agent or the user, not re-confirmed), **UNVERIFIED** (not checked).
 
 ## 1. Assignment
-PR #35 final documentation reconciliation (documentation only): state in `PROJECT_STATE.md` that M2.5.4.4 was accepted and merged as PR #34; in `PHASE_PLAN.md` keep M2.5.4.4 accepted and merged, show the PR #35 review corrections as implemented with PR #35 awaiting owner review and acceptance, and keep Stages D and E of M2.5.4 incomplete; supply an updated PR #35 description. Out of scope and not done: any code, test, schema, controller, PID, physics, solver or timestep change, committing the owner's recording, marking M2.5.4 or M2.5.4.5 complete or accepted.
+M2.5.4 Stage D1 — interactive phase profiling: instrumentation only (no physics or solver change) so interactive JSONL recordings show where simulation-step time goes; exact Git commit in the session metadata; overhead measured; tests and documentation. D2 (analysis) and D3 (optimization) were explicitly out of scope.
 
 ## 2. Git observation at delivery
-- VERIFIED: branch `m2/steering-mode-recording` (PR #35). This follow-up is ONE new local documentation-only commit on top of `1572589` (its hash is in the final report); `1572589` and `f8b0f23` are the earlier PR commits. Nothing pushed, no PR created or edited on GitHub, nothing merged, no review submitted. The PR #35 description could not be edited by the agent (no push or GitHub access by design): the updated text is delivered as a separate file for the owner to paste.
+- VERIFIED: branch `m2/d1-phase-profiling` created from `main` at `5b8d03133834c0aa383c13a9a88de41a23b0135f`; ONE local commit (its hash is in the final report). Nothing pushed, no PR, review or merge.
 
 ## 3. What was done
-- `PROJECT_STATE.md`: the M2.5.4.4 row now says accepted and merged as PR #34 (merge VERIFIED in Git, acceptance REPORTED by the owner); the M2.5.4.5 row says the PR #35 review corrections are implemented and PR #35 awaits owner review and acceptance.
-- `PHASE_PLAN.md`: the M2.5.4.5 bullet, the next-authorized-work boundary and the table row say the same; M2.5.4.4 stays accepted and merged; Stages D and E stay pending, not completed and not accepted.
-- This file replaced.
+- New `Simulation/Debug/step_profiler.gd` (accumulators, one clock seam), `Simulation/Debug/build_info.gd` (commit identification), `Tools/write_build_info.sh`, `Tools/profile_overhead_benchmark.gd`.
+- Instrumented `SimWorld._step_core`, `ConstraintSolver` (`_solve_profiled`, same calls and order), `TirePatchNormalSupport` (per-wheel sub-phases), the telemetry probe (`profile` per step, session `profiling` / `git_commit`), the validator (section 12, additive over schema version 2) and the scene (key F4 arms profiling for the next recording).
+- Documentation: `TESTING.md` ("Phase profiling": phases, boundaries, inclusive/exclusive semantics, schema, validator, owner procedure, overhead), `ARCHITECTURE.md`, `PROJECT_STATE.md`, `PHASE_PLAN.md`, this file.
 
 ## 4. Verification
-- No code, test or fixture file changed in this follow-up and no test was run for it. The last executed results are those of commit `1572589` and stay as recorded in `PROJECT_STATE.md` and `TESTING.md`: full suite 814 passed, 0 failed, 0 skipped (22673 checks), Godot 4.7.stable.official.5b4e0cb0f, and the validator PASS on the owner's real recording. This follow-up only checks wording consistency (a search for the stale phrases finds none).
-- REPORTED (project owner): the interactive checks were performed by the owner and found no issues. The agent did not perform or observe them.
+- VERIFIED (agent, Godot 4.7.2.stable.official.ed1daf0bf, Linux, headless): `godot --headless --path . --script res://Tests/run_tests.gd` -> 838 passed, 0 failed, 0 skipped (22900 checks). Base before the change: 814 passed.
+- VERIFIED: profiled run bit-identical to unprofiled; same solver call order; validator accepts a real profiled recording and legacy v2 recordings and rejects 23 injected malformed profiles.
+- VERIFIED (sandbox only): overhead about +4.6 % timers, +6.0 % recorded (`TESTING.md`).
+- UNVERIFIED: the owner's interactive recordings and the owner-machine overhead. The agent did not perform interactive validation.
 
 ## 5. Next action
-Owner review and acceptance decision for PR #35 (M2.5.4.5). The owner's recording is not in the repository and must not be committed without explicit authorization. M2.5.4 as a whole stays in progress: Stages D and E are pending and unauthorized until explicitly assigned.
+Owner: review D1, then capture at least three comparable interactive recordings with the procedure in `TESTING.md` ("Phase profiling", owner procedure) and provide them. D2 analysis starts only on an explicit assignment with those recordings; D3, D4 and Stage E are not started. M2.5.4 as a whole stays in progress.
