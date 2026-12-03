@@ -11,3 +11,6 @@ deliveries/
 *.bak
 *.swp
 .DS_Store
+
+# Optional launch-time source stamp written by Tools/write_build_info.sh (Simulation/Debug/build_info.gd); never committed
+/build_info.json

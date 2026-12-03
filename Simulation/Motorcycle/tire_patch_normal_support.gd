@@ -235,6 +235,12 @@ var _tire_failed: bool = false
 ## reset_warm_start() (an aborted step, or the caller after repairing the wheel state) releases it.
 var _withdrawal_fault: String = ""
 
+## M2.5.4 Stage D1 phase profiling (diagnostics only, null / -1 = inert). `profiler` is a StepProfiler and `profile_wheel` the wheel slot (0 front, 1 rear)
+## its owner assigned; both are set only while a profiled recording is active. With both set, prepare() and solve_iteration() take the profiled branches
+## below, which make the SAME calls in the SAME order and only read the clock (see StepProfiler for the accounting).
+var profiler = null
+var profile_wheel: int = -1
+
 
 func _init(p_ground: SimRigidBody, p_wheel: SimRigidBody, p_geometry: TireGeometry, p_wheel_radius: float, p_plane_point: Vector3,
 		p_plane_normal: Vector3, p_stiffness_density: float, p_damping_density: float, p_max_compression: float,
@@ -640,6 +646,8 @@ func _update_rows(dt: float, config) -> void:
 	_dt = dt
 	var result: Dictionary = TirePatchSampler.sample_compressed(body_b.position, body_b.orientation, geometry, wheel_radius, plane_point, plane_normal,
 			lateral_count, circumferential_count)
+	if profiler != null and profile_wheel >= 0 and profiler.step_open:
+		profiler.tire_sampled(profile_wheel)  # boundary between sampling and row building (profiling only)
 	if not (result["valid"] and is_finite(dt) and dt > 0.0):
 		last_reason = String(result["reason"]) if not result["valid"] else "invalid time step"
 		_clear_state()
@@ -722,6 +730,33 @@ func _update_rows(dt: float, config) -> void:
 ## Stage C: the tyre's start-of-solve frame (axes, reference speed, spin) is read BEFORE the normal warm start, so the frozen values are those of
 ## the start of the solve exactly as in the one-point contact; the tangential warm start follows the warm-started normal rows.
 func prepare(dt: float, config) -> void:
+	var p = profiler
+	if p != null and profile_wheel >= 0 and p.step_open:
+		# Profiled branch (M2.5.4 D1): the same four steps as below, with SimConstraint.prepare() written out so the clock can be read between its
+		# _update_rows() and its row loop. The calls and their order are identical; a test compares a profiled run with an unprofiled one bit for bit.
+		var base: int = profile_wheel * p.TIRE_FIELD_COUNT
+		p.tire_seen[profile_wheel] = 1
+		p.tire_sampled_at[profile_wheel] = -1
+		var t0: int = p.now()
+		_capture_tire_frame()
+		var t1: int = p.now()
+		_update_rows(dt, config)
+		var t2: int = p.now()
+		for row in rows:
+			row.prepare(config.min_row_denominator)
+			row.warm_start(config.warm_starting, config.warm_start_factor)
+		var t3: int = p.now()
+		_prepare_tire(config)
+		var t4: int = p.now()
+		var sampled: int = p.tire_sampled_at[profile_wheel]
+		if sampled < t1 or sampled > t2:
+			sampled = t2  # the sampler did not run (cannot happen) or the clock is not monotonic: attribute nothing to row building
+		p.tire_us[base + p.TF_SAMPLING] += sampled - t1
+		p.tire_us[base + p.TF_ROW_BUILD] += t2 - sampled
+		p.tire_us[base + p.TF_ROW_PREPARE] += t3 - t2
+		p.tire_us[base + p.TF_TIRE_PREPARE] += (t1 - t0) + (t4 - t3)  # tyre frame capture + the tyre response's warm start
+		p.tire_active_rows[profile_wheel] = rows.size() if contact_active else 0
+		return
 	_capture_tire_frame()
 	super.prepare(dt, config)
 	_prepare_tire(config)
@@ -731,6 +766,20 @@ func prepare(dt: float, config) -> void:
 ## of those rows as they are NOW (same iteration).
 func solve_iteration() -> void:
 	if contact_active:
+		var p = profiler
+		if p != null and profile_wheel >= 0 and p.step_open:
+			var base: int = profile_wheel * p.TIRE_FIELD_COUNT
+			p.tire_aggregate_scratch = 0
+			var t0: int = p.now()
+			super.solve_iteration()
+			var t1: int = p.now()
+			_solve_tire_iteration()
+			var t2: int = p.now()
+			var aggregate: int = p.tire_aggregate_scratch
+			p.tire_us[base + p.TF_NORMAL_ROWS] += t1 - t0
+			p.tire_us[base + p.TF_AGGREGATE] += aggregate
+			p.tire_us[base + p.TF_TANGENTIAL] += (t2 - t1) - aggregate
+			return
 		super.solve_iteration()
 		_solve_tire_iteration()
 
@@ -912,7 +961,13 @@ func _solve_tire_iteration() -> void:
 		return
 	if _tire_failed:
 		return  # terminal for the rest of this solve: no later iteration applies any tangential or rolling-resistance response
-	_update_aggregate()
+	var p = profiler
+	if p != null and profile_wheel >= 0 and p.step_open:
+		var t_aggregate: int = p.now()
+		_update_aggregate()
+		p.tire_aggregate_scratch += p.now() - t_aggregate  # read by the profiled solve_iteration(); the rest of this function is the tangential response
+	else:
+		_update_aggregate()
 	if not _agg_valid:
 		# A non-finite aggregate is a failure, never a skipped sample.
 		if not is_finite(_agg_impulse):

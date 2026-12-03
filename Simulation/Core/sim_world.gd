@@ -53,6 +53,15 @@ const ORIENTATION_NORM_TOLERANCE: float = 1.0e-5
 ## depends on it. Steps refused by preflight() are not attempts and are not reported.
 var step_observer = null
 
+## Optional phase profiler (M2.5.4 Stage D1, diagnostics only; see Simulation/Debug/step_profiler.gd). null = inert: the only cost is a null check at
+## each instrumented site. When set, `_step_core` calls `begin_step()`, `mark(phase)` between its existing statements and `end_step()`, and the
+## constraint solver (which receives the same object) reads the clock around its phases. The profiler only READS a clock: it never touches bodies,
+## constraints, providers or their order, and a profiled step is bit-identical to an unprofiled one. Set it through this property so the solver gets it too.
+var profiler = null:
+	set(value):
+		profiler = value
+		_solver.profiler = value
+
 var _reported_error: String = ""
 var _next_body_id: int = 0
 var _solver: ConstraintSolver = ConstraintSolver.new()
@@ -278,17 +287,24 @@ func _step_unchecked() -> bool:
 	return completed
 
 
-## The fixed step itself (formerly the body of _step_unchecked, unchanged).
+## The fixed step itself (formerly the body of _step_unchecked). The only additions since M2.5.3 are the `profiler` marks, which read a clock and nothing else.
 func _step_core() -> bool:
+	var p = profiler
+	if p != null:
+		p.begin_step()
 	var dt: float = config.fixed_timestep
 	for body in bodies:
 		body.previous_state.capture_from(body)
+	if p != null:
+		p.mark(p.PH_CAPTURE_STATE)
 	for body in bodies:
 		if not body.is_static():
 			body.apply_force(config.gravity * body.mass)
 	for provider in force_providers:
 		if provider.enabled:
 			provider.apply_forces(dt, config)
+	if p != null:
+		p.mark(p.PH_FORCES)
 	for body in bodies:
 		if not SimIntegrator.integrate_velocities(body, dt):
 			_abort_step("body %d (%s): implicit gyroscopic solve failed (non-finite input or no convergence, |w| dt = %s)" % [body.id, body.body_name, body.angular_velocity.length() * dt])
@@ -298,7 +314,9 @@ func _step_core() -> bool:
 	if fault != "":
 		_abort_step(fault + " after velocity integration (before the constraint solve)")
 		return false
-	_solver.solve(constraints, dt, config)
+	if p != null:
+		p.mark(p.PH_INTEGRATE_VELOCITIES)
+	_solver.solve(constraints, dt, config)  # a profiled solver closes its own four phases (prepare, physical, split setup + split, finish)
 	fault = _invalid_state_description(false)
 	if fault != "":
 		_abort_step(fault + " after the constraint solve")
@@ -315,6 +333,8 @@ func _step_core() -> bool:
 		body.clear_accumulators()
 	step_count += 1
 	simulation_time += dt
+	if p != null:
+		p.end_step()  # the last segment (validation, position integration, publication) is the post-solve phase
 	return true
 
 
@@ -359,6 +379,8 @@ static func _vec_finite(v: Vector3) -> bool:
 ## clear_numerical_fault() starts from a consistent cold solver state. Pose-derived tracker state (the hinge angle) is not
 ## touched by the solver before the bodies move, so it already agrees with the restored poses.
 func _abort_step(message: String) -> void:
+	if profiler != null:
+		profiler.abort_step()  # the accumulators of an aborted step are partial and are never reported
 	for body in bodies:
 		body.position = body.previous_state.position
 		body.orientation = body.previous_state.orientation

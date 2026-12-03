@@ -432,7 +432,10 @@ func test_existing_telemetry_fields_are_unchanged() -> void:
 	for key in ["type", "schema_version", "session_id", "t", "file", "started_utc", "started_unix", "system", "scene", "motorcycle_prototype", "simulation", "controller", "git_commit", "input_semantics", "unavailable"]:
 		check(session.has(key), "session field %s still present" % key)
 	check(int(session.schema_version) == Recorder.SCHEMA_VERSION and Recorder.SCHEMA_VERSION == 2, "schema version is 2")
-	check(session.git_commit == null and session.unavailable.has("git_commit"), "git_commit is still explicitly unavailable")
+	# D1: the commit is now read at run time. It is either a full hash (and then not listed as unavailable) or null WITH a reason; never invented.
+	var commit_ok: bool = (session.git_commit is String and session.git_commit.length() in [40, 64] and not session.unavailable.has("git_commit")) \
+			or (session.git_commit == null and session.unavailable.has("git_commit") and str(session.unavailable.git_commit) != "")
+	check(commit_ok, "git_commit is a full object name, or null with an explicit reason")
 	check(not session.unavailable.has("controller") and session.controller.steering.initial_mode == "manual", "the controller is now described, no longer `unavailable`")
 	var step: Dictionary = of_type(recs, "step")[0]
 	for key in ["type", "t", "step", "epoch", "sim_step", "sim_time", "dt", "duration_ms", "completed", "fault", "in_frame", "inputs_applied", "inputs", "control_torques", "chassis", "roll_angle", "roll_rate", "steering_angle", "steering_rate", "wheel_spin"]:
