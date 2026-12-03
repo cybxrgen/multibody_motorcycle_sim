@@ -17,6 +17,8 @@ extends RefCounted
 ##  7. the motor representation is consistent: a released motor has null target speed and torque cap, an enabled motor finite numbers, Disabled never
 ##     enables the motor, Manual enables it exactly when the manual steering input is not 0 with target = input * max rate, Steering angle enables it
 ##     exactly when the PID update was valid with target = PID output [MOTOR_INCONSISTENT]
+##     and an enabled motor's `max_torque` equals the session's configured `controller.steering.max_steering_torque` (the one authority MotorcycleControls
+##     sets in Manual and in Steering angle) [TORQUE_CAP_MISMATCH]; that configured value must itself be a finite number > 0 [SESSION_FIELD_INVALID]
 ##  8. Steering angle records carry the full PID object with finite numbers (when valid), error = setpoint - measurement, and a PID configuration
 ##     (session snapshot or steering_pid_config event) is known [PID_MISSING, PID_FIELD_INVALID, PID_INCONSISTENT, PID_CONFIG_MISSING]
 ##  9. Disabled and Manual records carry no PID values (a non-null `pid` there would present stale or inactive PID state as current) [PID_STALE]
@@ -35,6 +37,7 @@ const SUPPORTED_SCHEMA: int = 2
 const MODES: Array = ["disabled", "manual", "steering_angle"]
 const MAX_REPORTED: int = 200  # errors and warnings kept in the report (the counts are exact)
 const TOLERANCE: float = 1.0e-9  # relative, for values that went through the JSON text round trip
+const TORQUE_TOLERANCE: float = 1.0e-12  # relative, for the torque cap: a constant that the round trip changes by at most ~1e-16, so any real difference is far above this
 
 var _report: Dictionary = {}
 var _line: int = 0
@@ -43,6 +46,7 @@ var _end_seen: bool = false
 var _semantic: bool = true  # false when the schema cannot carry steering state (no per-step checks)
 var _expected_mode: String = ""  # the mode implied by the session record, the events and the steps so far ("" = unknown)
 var _max_rate: Variant = null
+var _max_torque: Variant = null  # the configured steering torque cap (N m) from the session record
 var _config_known: bool = false
 var _pid_limits: Variant = null
 var _last_step: int = -1
@@ -106,6 +110,7 @@ func _begin() -> void:
 	_semantic = true
 	_expected_mode = ""
 	_max_rate = null
+	_max_torque = null
 	_config_known = false
 	_pid_limits = null
 	_last_step = -1
@@ -208,6 +213,10 @@ func _session(number: int, rec: Dictionary) -> void:
 		_max_rate = float(steering.max_steering_rate)
 	else:
 		_error(number, "SESSION_FIELD_INVALID", "controller.steering.max_steering_rate must be a finite number > 0")
+	if _is_number(steering.get("max_steering_torque")) and float(steering.max_steering_torque) > 0.0:
+		_max_torque = float(steering.max_steering_torque)
+	else:
+		_error(number, "SESSION_FIELD_INVALID", "controller.steering.max_steering_torque must be a finite number > 0 (it is the reference for every motor torque cap)")
 	var pid: Variant = steering.get("pid")
 	if pid is Dictionary:
 		if _pid_config_valid(pid):
@@ -262,12 +271,12 @@ func _step(number: int, rec: Dictionary) -> void:
 	if _expected_mode != "" and mode != _expected_mode:
 		_error(number, "MODE_CHANGE_UNRECORDED", "the step records mode %s but the last known mode is %s and no steering_mode_change event lies between" % [mode, _expected_mode])
 	_expected_mode = mode
-	var motor_ok: bool = _check_motor(number, steering.get("motor"))
+	var motor_ok: bool = _check_motor(number, steering.get("motor"), int(index) if _is_index(index) else _last_step)
 	_check_pid(number, mode, steering, rec, motor_ok)
 
 
 ## Returns true when the motor object is structurally valid (the mode-specific checks need it).
-func _check_motor(number: int, motor: Variant) -> bool:
+func _check_motor(number: int, motor: Variant, step_index: int) -> bool:
 	if not (motor is Dictionary) or typeof(motor.get("enabled")) != TYPE_BOOL:
 		_error(number, "MOTOR_INCONSISTENT", "steering.motor must be an object with a boolean `enabled`")
 		return false
@@ -275,6 +284,10 @@ func _check_motor(number: int, motor: Variant) -> bool:
 		if not _is_number(motor.get("target_speed")) or not _is_number(motor.get("max_torque")) or float(motor.max_torque) <= 0.0:
 			_error(number, "MOTOR_INCONSISTENT", "the motor is enabled but target_speed / max_torque are not finite numbers with max_torque > 0")
 			return false
+		# an enabled motor must carry the configured authority; a positive but wrong cap would otherwise pass (a released motor has no cap to compare)
+		if _max_torque != null and absf(float(motor.max_torque) - float(_max_torque)) > TORQUE_TOLERANCE * maxf(1.0, absf(float(_max_torque))):
+			_error(number, "TORQUE_CAP_MISMATCH", "step %d: the enabled motor's max_torque is %s N m but the session configures max_steering_torque %s N m" % [step_index, motor.max_torque, _max_torque])
+			# no early return: the motor object is structurally valid, so the mode-specific checks below still run on this step
 	elif motor.get("target_speed") != null or motor.get("max_torque") != null:
 		_error(number, "MOTOR_INCONSISTENT", "the motor is released but target_speed / max_torque are not null (a released motor has no command)")
 		return false

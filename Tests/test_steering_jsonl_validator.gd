@@ -231,3 +231,68 @@ func test_the_command_line_returns_the_documented_exit_statuses() -> void:
 	var start: int = json_run.text.find("{")
 	var parsed: Variant = JSON.parse_string(json_run.text.substr(start)) if start >= 0 else null
 	check(json_run.code == 0 and parsed is Dictionary and parsed.ok == true and int(parsed.telemetry_samples) == 16 and parsed.attribution_complete == true, "--json prints one machine-readable report (exit %d)" % json_run.code)
+
+
+# ---------------------------------------------------------------- motor torque cap against the configured authority (PR #35 review, P2)
+
+
+func line_of(records: Array, record: Dictionary) -> int:
+	return records.find(record) + 1
+
+
+func test_a_positive_but_wrong_torque_cap_on_an_enabled_motor_is_rejected_with_the_expected_and_actual_values() -> void:
+	var clean: Dictionary = validate(fixture_records())
+	check(clean.ok, "precondition: the untouched fixture (session max_steering_torque 40.0, every enabled motor 40.0) is valid")
+	# Manual: step 4 is an enabled manual sample; Steering angle: step 8 an enabled PID sample. 41.0 and 20.0 are positive and finite.
+	for case in [[4, 41.0, "manual"], [8, 20.0, "steering_angle"]]:
+		var records: Array = fixture_records()
+		var step: Dictionary = step_of(records, case[0])
+		check(step.steering.mode == case[2] and step.steering.motor.enabled == true, "precondition: step %d is an enabled %s sample" % [case[0], case[2]])
+		step.steering.motor["max_torque"] = case[1]
+		var report: Dictionary = validate(records)
+		var hits: Array = report.errors.filter(func(e): return e.code == "TORQUE_CAP_MISMATCH")
+		check(not report.ok and hits.size() == 1, "%s: exactly one TORQUE_CAP_MISMATCH (got %s)" % [case[2], JSON.stringify(codes(report))])
+		if hits.size() == 1:
+			check(hits[0].line == line_of(records, step), "%s: the error carries the offending line %d (got %d)" % [case[2], line_of(records, step), hits[0].line])
+			check(hits[0].message.contains("step %d" % case[0]) and hits[0].message.contains(str(case[1])) and hits[0].message.contains("40"), "%s: the message names the step and both values: %s" % [case[2], hits[0].message])
+		check(codes(report).filter(func(c): return c != "TORQUE_CAP_MISMATCH").is_empty(), "%s: nothing else is flagged, the cap is the only defect" % case[2])
+
+
+func test_the_torque_cap_comparison_is_not_loose_and_not_hair_trigger() -> void:
+	var near: Array = fixture_records()
+	step_of(near, 4).steering.motor["max_torque"] = 40.0 + 1.0e-14  # far below the 1e-12 relative tolerance: a serialization-level difference
+	check(validate(near).ok, "a difference of 1e-14 N m (round-trip scale) is accepted")
+	var off: Array = fixture_records()
+	step_of(off, 4).steering.motor["max_torque"] = 40.0 * (1.0 + 1.0e-9)  # 4e-8 N m, a real (if tiny) difference
+	check(codes(validate(off)).has("TORQUE_CAP_MISMATCH"), "a relative difference of 1e-9 is rejected")
+
+
+func test_the_session_must_state_a_usable_configured_torque() -> void:
+	for bad in [null, 0.0, -40.0]:
+		var records: Array = fixture_records()
+		records[0].controller.steering["max_steering_torque"] = bad
+		var report: Dictionary = validate(records)
+		check(not report.ok and report.errors.any(func(e): return e.code == "SESSION_FIELD_INVALID" and e.message.contains("max_steering_torque")), "max_steering_torque %s in the session is rejected" % str(bad))
+	var absent: Array = fixture_records()
+	absent[0].controller.steering.erase("max_steering_torque")
+	check(codes(validate(absent)).has("SESSION_FIELD_INVALID"), "an absent max_steering_torque is rejected")
+
+
+func test_released_and_enabled_zero_speed_motors_are_still_distinguished_and_a_zero_speed_motor_needs_the_right_cap() -> void:
+	var records: Array = fixture_records()
+	# the fixture already holds released motors (manual neutral, disabled, an invalid PID update): they carry no cap and must keep passing
+	check(validate(records).ok and step_of(records, 0).steering.motor.max_torque == null and step_of(records, 12).steering.motor.enabled == false, "released motors (null cap) pass")
+	# an enabled motor whose target speed is exactly 0.0: steering angle with setpoint == measurement (error 0, output 0)
+	var zero: Array = fixture_records()
+	var step: Dictionary = step_of(zero, 7)
+	step.steering["pid"] = {"setpoint": 0.02, "measurement": 0.02, "error": 0.0, "output": 0.0, "unsaturated_output": 0.0, "saturation": 0, "valid": true}
+	step.steering["motor"] = {"enabled": true, "target_speed": 0.0, "max_torque": 40.0}
+	var ok: Dictionary = validate(zero)
+	check(ok.ok, "an enabled zero-speed motor with the configured cap passes: %s" % JSON.stringify(ok.errors))
+	step.steering.motor["max_torque"] = 25.0
+	var wrong: Dictionary = validate(zero)
+	check(not wrong.ok and codes(wrong) == ["TORQUE_CAP_MISMATCH"], "the same zero-speed motor with a wrong cap is rejected: %s" % JSON.stringify(codes(wrong)))
+	# a released motor must still carry no cap at all (null), even if the wrong value would "match" nothing
+	var released: Array = fixture_records()
+	step_of(released, 0).steering.motor["max_torque"] = 40.0
+	check(codes(validate(released)).has("MOTOR_INCONSISTENT"), "a released motor that records a torque cap is still rejected")
