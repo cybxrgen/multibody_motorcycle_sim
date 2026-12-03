@@ -30,7 +30,7 @@ extends RefCounted
 ## 12. PHASE PROFILING (M2.5.4 Stage D1; ADDITIVE over schema version 2, nothing above changes). The session record's `profiling` object says whether the
 ##     step records carry a `profile`: absent = a recording made before D1 ("legacy": no profile keys are expected, every earlier check applies unchanged),
 ##     {enabled: false} = profiling was off, {enabled: true, schema: 1, unit: "us", ...} = every COMPLETED step has a `profile` object and every aborted step
-##     has `profile: null` [PROFILING_SESSION_INVALID, PROFILE_MISSING, PROFILE_UNEXPECTED]. A profile must have finite non-negative integer microsecond
+##     has `profile: null` [PROFILING_SESSION_INVALID, PROFILING_CLOCK_INVALID, PROFILING_RESOLUTION_INVALID, PROFILE_MISSING, PROFILE_UNEXPECTED]. A profile must have finite non-negative integer microsecond
 ##     fields, exactly the nine phases of the session vocabulary, and consistent accounting: the phases add up to `core_us`, `total_us >= core_us` with
 ##     `unclassified_us = total_us - core_us`, `total_us` equal to the step's `duration_ms` (x 1000), the solver iteration counters equal the session's
 ##     `simulation.solver_iterations`, class constraint / row counts add up to the solver's, the class times of each solver stage add up to that stage's phase,
@@ -431,17 +431,36 @@ func _session_profiling(number: int, rec: Dictionary) -> void:
 		_report.profiling = "disabled"
 		return
 	var problems: PackedStringArray = PackedStringArray()
-	if profiling.get("schema") != StepProfiler.PROFILE_SCHEMA:
+	var schema: Variant = profiling.get("schema")  # type-guarded comparisons: a malformed value must produce a diagnostic, never a type error
+	if not (_is_number(schema) and float(schema) == float(StepProfiler.PROFILE_SCHEMA)):
 		problems.append("schema is %s, only %d is supported" % [JSON.stringify(profiling.get("schema")), StepProfiler.PROFILE_SCHEMA])
-	if profiling.get("unit") != "us":
+	if not (profiling.get("unit") is String and profiling.get("unit") == "us"):
 		problems.append("unit is %s, expected \"us\"" % JSON.stringify(profiling.get("unit")))
+	var clock_ok: bool = true
+	if not profiling.has("clock"):
+		_error(number, "PROFILING_CLOCK_INVALID", "profiling is enabled but `clock` is missing (expected %s)" % JSON.stringify(StepProfiler.CLOCK_ID))
+		clock_ok = false
+	elif not (profiling.clock is String and profiling.clock == StepProfiler.CLOCK_ID):
+		_error(number, "PROFILING_CLOCK_INVALID", "profiling.clock is %s, expected %s (the only supported timing source)" % [JSON.stringify(profiling.clock), JSON.stringify(StepProfiler.CLOCK_ID)])
+		clock_ok = false
+	var resolution_ok: bool = true
+	if not profiling.has("resolution_us"):
+		_error(number, "PROFILING_RESOLUTION_INVALID", "profiling is enabled but `resolution_us` is missing (expected a positive integer number of microseconds, %d for the documented clock)" % StepProfiler.RESOLUTION_US)
+		resolution_ok = false
+	elif not _is_index(profiling.resolution_us) or int(profiling.resolution_us) < 1:
+		_error(number, "PROFILING_RESOLUTION_INVALID", "profiling.resolution_us is %s, expected a finite positive integer number of microseconds" % JSON.stringify(profiling.resolution_us))
+		resolution_ok = false
+	elif int(profiling.resolution_us) != StepProfiler.RESOLUTION_US:
+		_error(number, "PROFILING_RESOLUTION_INVALID", "profiling.resolution_us is %s, but the documented clock resolves %d us" % [JSON.stringify(profiling.resolution_us), StepProfiler.RESOLUTION_US])
+		resolution_ok = false
 	for key in ["phases", "classes", "stages", "tire_fields", "wheels"]:
 		var expected: Array = {"phases": StepProfiler.PHASE_NAMES, "classes": StepProfiler.CLASS_NAMES, "stages": StepProfiler.STAGE_NAMES,
 				"tire_fields": StepProfiler.TIRE_FIELD_NAMES, "wheels": StepProfiler.WHEEL_NAMES}[key]
 		if JSON.stringify(profiling.get(key)) != JSON.stringify(expected):
 			problems.append("%s is %s, expected %s" % [key, JSON.stringify(profiling.get(key)), JSON.stringify(expected)])
-	if not problems.is_empty():
-		_error(number, "PROFILING_SESSION_INVALID", "profiling is enabled but its description is unusable: " + "; ".join(problems))
+	if not problems.is_empty() or not clock_ok or not resolution_ok:
+		if not problems.is_empty():
+			_error(number, "PROFILING_SESSION_INVALID", "profiling is enabled but its description is unusable: " + "; ".join(problems))
 		_profiling = "invalid"
 		_report.profiling = "invalid"
 		return

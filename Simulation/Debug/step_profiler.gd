@@ -74,6 +74,9 @@ const WHEEL_COUNT: int = 2
 
 ## Profile record layout version written in the session record (`profiling.schema`).
 const PROFILE_SCHEMA: int = 1
+## Clock identifier and resolution written in the session record and required by the validator (one definition for emitter and validator).
+const CLOCK_ID: String = "Time.get_ticks_usec (monotonic)"
+const RESOLUTION_US: int = 1
 
 # Accumulators of the CURRENT step (public on purpose: the instrumented hot paths add to them directly, without a call).
 var phase_us: PackedInt64Array = PackedInt64Array()
@@ -234,6 +237,6 @@ func build_record(total_us: int) -> Dictionary:
 static func session_description(enabled: bool) -> Dictionary:
 	if not enabled:
 		return {"enabled": false}
-	return {"enabled": true, "schema": PROFILE_SCHEMA, "clock": "Time.get_ticks_usec (monotonic)", "unit": "us", "resolution_us": 1,
+	return {"enabled": true, "schema": PROFILE_SCHEMA, "clock": CLOCK_ID, "unit": "us", "resolution_us": RESOLUTION_US,
 		"phases": PHASE_NAMES.duplicate(), "classes": CLASS_NAMES.duplicate(), "stages": STAGE_NAMES.duplicate(),
 		"tire_fields": TIRE_FIELD_NAMES.duplicate(), "wheels": WHEEL_NAMES.duplicate()}

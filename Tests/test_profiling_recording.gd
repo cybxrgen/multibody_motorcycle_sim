@@ -205,7 +205,11 @@ func test_profiling_session_description_errors_and_unusable_vocabulary() -> void
 		func(s): s["profiling"] = "yes",
 		func(s): s.profiling["enabled"] = "true",
 		func(s): s.profiling["schema"] = 2,
+		func(s): s.profiling["schema"] = "1",
+		func(s): s.profiling["schema"] = null,
 		func(s): s.profiling["unit"] = "ms",
+		func(s): s.profiling["unit"] = 1,
+		func(s): s.profiling.erase("unit"),
 		func(s): s.profiling["phases"] = ["capture_state"],
 	]
 	for edit in edits:
@@ -244,30 +248,73 @@ func _write(path: String, text: String) -> void:
 	f.close()
 
 
-func test_build_info_reads_head_stamp_packed_refs_and_never_invents() -> void:
+const HASH_A: String = "0123456789abcdef0123456789abcdef01234567"
+const HASH_B: String = "fedcba9876543210fedcba9876543210fedcba98"
+
+
+func _build_root() -> String:
 	var root: String = "user://test_buildinfo_%08x" % randi()
 	_dirs.append(root)
-	var hash_a: String = "0123456789abcdef0123456789abcdef01234567"
-	var hash_b: String = "fedcba9876543210fedcba9876543210fedcba98"
+	return root
+
+
+func _stamp(root: String, text: String) -> void:
+	_write(root + "/build_info.json", text)
+
+
+func test_build_info_git_metadata_wins_over_a_different_stamp() -> void:
+	var root: String = _build_root()
+	_write(root + "/.git/HEAD", HASH_A + "\n")
+	_stamp(root, "{\"git_commit\": \"%s\"}" % HASH_B)
 	var r: Dictionary = BuildInfo.read(root)
-	check(r.commit == null and r.reason != "", "no .git and no stamp: null with a reason")
-	_write(root + "/.git/HEAD", hash_a + "\n")
-	check(BuildInfo.read(root).commit == hash_a and BuildInfo.read(root).source == "git_head", "a detached HEAD is read")
+	check(r.commit == HASH_A and r.source == "git_head" and r.reason == "", "Git HEAD and a stamp with different valid hashes: Git HEAD wins (a stale stamp never overrides it)")
 	_write(root + "/.git/HEAD", "ref: refs/heads/topic\n")
-	check(BuildInfo.read(root).commit == null and BuildInfo.read(root).reason.contains("refs/heads/topic"), "a ref that resolves nowhere is null with the reason")
-	_write(root + "/.git/packed-refs", "# pack-refs\n%s refs/heads/topic\n^%s\n" % [hash_b, hash_a])
-	check(BuildInfo.read(root).commit == hash_b, "a ref found only in packed-refs is read")
-	_write(root + "/.git/refs/heads/topic", hash_a.to_upper() + "\n")
-	check(BuildInfo.read(root).commit == hash_a, "a loose ref wins over packed-refs and is lower-cased")
-	_write(root + "/build_info.json", "{\"git_commit\": \"%s\"}" % hash_b)
-	check(BuildInfo.read(root).commit == hash_b and BuildInfo.read(root).source == "build_info.json", "the launch-time stamp takes precedence")
-	_write(root + "/build_info.json", "{\"git_commit\": \"not-a-hash\"}")
-	var bad: Dictionary = BuildInfo.read(root)
-	check(bad.commit == hash_a, "an invalid stamp is ignored (falls back to the repository), never trusted")
+	_write(root + "/.git/refs/heads/topic", HASH_A + "\n")
+	check(BuildInfo.read(root).commit == HASH_A and BuildInfo.read(root).source == "git_head", "also when HEAD is a symbolic ref to a loose ref")
+	cleanup()
+
+
+func test_build_info_falls_back_to_the_stamp_without_usable_git_metadata() -> void:
+	var root: String = _build_root()
+	_stamp(root, "{\"git_commit\": \"%s\"}" % HASH_B.to_upper())
+	var r: Dictionary = BuildInfo.read(root)
+	check(r.commit == HASH_B and r.source == "build_info.json" and r.reason == "", "no Git metadata at all (an exported build): the valid stamp is used, lower-cased")
 	_write(root + "/.git/HEAD", "garbage\n")
-	var none: Dictionary = BuildInfo.read(root)
-	check(none.commit == null and none.reason.contains("build_info.json") and none.reason.contains("HEAD"), "invalid stamp and unreadable HEAD: null, both reasons stated")
-	check(BuildInfo.is_hash(hash_a) and not BuildInfo.is_hash("abc") and not BuildInfo.is_hash(hash_a.substr(1) + "z"), "is_hash accepts only full hexadecimal object names")
+	r = BuildInfo.read(root)
+	check(r.commit == HASH_B and r.source == "build_info.json", "malformed Git metadata (HEAD is neither a hash nor a ref): the valid stamp is used")
+	_write(root + "/.git/HEAD", "ref: refs/heads/missing\n")
+	r = BuildInfo.read(root)
+	check(r.commit == HASH_B and r.source == "build_info.json", "a ref that resolves nowhere: the valid stamp is used")
+	cleanup()
+
+
+func test_build_info_is_null_with_an_explicit_reason_when_nothing_is_usable() -> void:
+	var root: String = _build_root()
+	var r: Dictionary = BuildInfo.read(root)
+	check(r.commit == null and r.source == null and r.reason.contains(".git") and r.reason.contains("build_info.json"), "neither source exists: null, and the reason names both")
+	_stamp(root, "{\"git_commit\": \"not-a-hash\"}")
+	r = BuildInfo.read(root)
+	check(r.commit == null and r.reason.contains("build_info.json") and r.reason.contains("no valid git_commit"), "an invalid stamp and no Git metadata: null, the stamp is reported as invalid")
+	_write(root + "/.git/HEAD", "garbage\n")
+	r = BuildInfo.read(root)
+	check(r.commit == null and r.reason.contains("HEAD") and r.reason.contains("build_info.json"), "invalid stamp and malformed HEAD: null, both reasons stated")
+	_stamp(root, "not json at all")
+	check(BuildInfo.read(root).commit == null, "an unparseable stamp is never trusted")
+	_stamp(root, "{\"git_commit\": 12345}")
+	check(BuildInfo.read(root).commit == null, "a non-string stamp value is never trusted")
+	cleanup()
+
+
+func test_build_info_reads_detached_loose_and_packed_refs() -> void:
+	var root: String = _build_root()
+	_write(root + "/.git/HEAD", HASH_A + "\n")
+	check(BuildInfo.read(root).commit == HASH_A and BuildInfo.read(root).source == "git_head", "a detached HEAD is read")
+	_write(root + "/.git/HEAD", "ref: refs/heads/topic\n")
+	_write(root + "/.git/packed-refs", "# pack-refs\n%s refs/heads/topic\n^%s\n" % [HASH_B, HASH_A])
+	check(BuildInfo.read(root).commit == HASH_B, "a ref found only in packed-refs is read (the peeled ^ line is ignored)")
+	_write(root + "/.git/refs/heads/topic", HASH_A.to_upper() + "\n")
+	check(BuildInfo.read(root).commit == HASH_A, "a loose ref wins over packed-refs and is lower-cased")
+	check(BuildInfo.is_hash(HASH_A) and not BuildInfo.is_hash("abc") and not BuildInfo.is_hash(HASH_A.substr(1) + "z"), "is_hash accepts only full hexadecimal object names")
 	cleanup()
 
 
@@ -287,4 +334,65 @@ func test_the_session_record_uses_the_probes_build_root() -> void:
 	var none: Dictionary = probe.session_metadata("t", "p")
 	check(none.git_commit == null and none.unavailable.has("git_commit"), "an undeterminable commit is null with an explicit reason")
 	probe.detach()
+	cleanup()
+
+
+# --- profiling clock and resolution metadata ---
+
+func _session_edited(lines: PackedStringArray, edit: Callable) -> PackedStringArray:
+	var out: PackedStringArray = lines.duplicate()
+	for i in out.size():
+		var rec: Variant = JSON.parse_string(out[i])
+		if rec is Dictionary and rec.get("type") == "session":
+			edit.call(rec)
+			out[i] = JSON.stringify(rec)
+			break
+	return out
+
+
+func test_the_session_clock_and_resolution_are_validated() -> void:
+	var lines: PackedStringArray = _record(true)
+	var session: Dictionary = _first(lines, "session")
+	check(session.profiling.clock == StepProfiler.CLOCK_ID and session.profiling.resolution_us == StepProfiler.RESOLUTION_US, "the emitter writes the documented clock and resolution")
+	check(_validate(lines).errors.is_empty(), "valid clock and resolution metadata are accepted")
+	var clock_cases: Array = [
+		["missing", func(s): s.profiling.erase("clock")],
+		["wrong text", func(s): s.profiling["clock"] = "Time.get_unix_time_from_system"],
+		["empty", func(s): s.profiling["clock"] = ""],
+		["not a string", func(s): s.profiling["clock"] = 7],
+		["null", func(s): s.profiling["clock"] = null]]
+	for c in clock_cases:
+		var codes: Array = _codes(_validate(_session_edited(lines, c[1])))
+		check("PROFILING_CLOCK_INVALID" in codes, "clock %s is rejected with PROFILING_CLOCK_INVALID (got %s)" % [c[0], str(codes)])
+	var resolution_cases: Array = [
+		["missing", func(s): s.profiling.erase("resolution_us")],
+		["zero", func(s): s.profiling["resolution_us"] = 0],
+		["negative", func(s): s.profiling["resolution_us"] = -1],
+		["fractional", func(s): s.profiling["resolution_us"] = 0.5],
+		["a string", func(s): s.profiling["resolution_us"] = "1"],
+		["null", func(s): s.profiling["resolution_us"] = null],
+		["unsupported value", func(s): s.profiling["resolution_us"] = 1000]]
+	for c in resolution_cases:
+		var codes: Array = _codes(_validate(_session_edited(lines, c[1])))
+		check("PROFILING_RESOLUTION_INVALID" in codes, "resolution %s is rejected with PROFILING_RESOLUTION_INVALID (got %s)" % [c[0], str(codes)])
+	for literal in ["Infinity", "-Infinity", "NaN", "1e400"]:
+		var text: PackedStringArray = lines.duplicate()
+		for i in text.size():
+			if text[i].contains("\"type\":\"session\""):
+				var at: int = text[i].find("\"resolution_us\":")
+				var end: int = at + "\"resolution_us\":".length()
+				while end < text[i].length() and not (text[i][end] in [",", "}"]):
+					end += 1
+				text[i] = text[i].substr(0, at) + "\"resolution_us\":" + literal + text[i].substr(end)
+				break
+		check(not _validate(text).errors.is_empty(), "a non-finite resolution literal (%s) never passes validation" % literal)
+	cleanup()
+
+
+func test_clock_validation_does_not_touch_legacy_or_disabled_recordings() -> void:
+	var legacy: PackedStringArray = _session_edited(_record(false), func(s): s.erase("profiling"))
+	var report: Dictionary = _validate(legacy)
+	check(report.errors.is_empty() and report.profiling == "legacy", "a recording without profiling metadata is still accepted (errors %s)" % str(_codes(report)))
+	var off: Dictionary = _validate(_record(false))
+	check(off.errors.is_empty() and off.profiling == "disabled", "profiling disabled needs no clock or resolution")
 	cleanup()

@@ -6,21 +6,21 @@
 Labels: **VERIFIED** (confirmed by inspection/execution), **REPORTED** (stated by an earlier agent or the user, not re-confirmed), **UNVERIFIED** (not checked).
 
 ## 1. Assignment
-M2.5.4 Stage D1 — interactive phase profiling: instrumentation only (no physics or solver change) so interactive JSONL recordings show where simulation-step time goes; exact Git commit in the session metadata; overhead measured; tests and documentation. D2 (analysis) and D3 (optimization) were explicitly out of scope.
+PR #36 review follow-up (Stage D1): (1) build-commit attribution prefers readable Git metadata over `build_info.json`; (2) the validator checks the profiling `clock` and `resolution_us`; (3) `PHASE_PLAN.md` describes the current state and immediate plan instead of a milestone chronology, and stale M2.5.4.5 statements are corrected. No physics, solver, controller or schema-version change.
 
 ## 2. Git observation at delivery
-- VERIFIED: branch `m2/d1-phase-profiling` created from `main` at `5b8d03133834c0aa383c13a9a88de41a23b0135f`; ONE local commit (its hash is in the final report). Nothing pushed, no PR, review or merge.
+- VERIFIED: the published PR #36 head `d0cb2b9f787e6c94c7693f0ff3f6c9dd02a8e06d` (remote branch `m2/d1-phase-profiling`, REPORTED by `git ls-remote`) has exactly the tree of the agent's earlier local commit `b0b3b89`; this follow-up is ONE new local commit on top of `d0cb2b9` (its hash is in the final report). Nothing pushed, no PR created, no review submitted, nothing merged.
 
 ## 3. What was done
-- New `Simulation/Debug/step_profiler.gd` (accumulators, one clock seam), `Simulation/Debug/build_info.gd` (commit identification), `Tools/write_build_info.sh`, `Tools/profile_overhead_benchmark.gd`.
-- Instrumented `SimWorld._step_core`, `ConstraintSolver` (`_solve_profiled`, same calls and order), `TirePatchNormalSupport` (per-wheel sub-phases), the telemetry probe (`profile` per step, session `profiling` / `git_commit`), the validator (section 12, additive over schema version 2) and the scene (key F4 arms profiling for the next recording).
-- Documentation: `TESTING.md` ("Phase profiling": phases, boundaries, inclusive/exclusive semantics, schema, validator, owner procedure, overhead), `ARCHITECTURE.md`, `PROJECT_STATE.md`, `PHASE_PLAN.md`, this file.
+- `build_info.gd`: Git HEAD (detached, loose or packed ref) first, valid stamp second, otherwise `null` with an explicit reason.
+- `steering_jsonl_validator.gd`: `PROFILING_CLOCK_INVALID` and `PROFILING_RESOLUTION_INVALID`; malformed `schema` / `unit` / `clock` values now yield diagnostics instead of a type error (a defect the new tests exposed). `step_profiler.gd` exports the clock constants the validator uses.
+- Tests: build-info precedence, fallback, failure and ref-format cases; clock and resolution valid / missing / malformed / non-finite cases; legacy and disabled recordings unaffected.
+- Documentation: `PHASE_PLAN.md` restructured (current milestone, active D1 work, next action; history stays in the milestone table), `PROJECT_STATE.md` (M2.5.4.5 accepted and merged as PR #35; D1 evidence), `TESTING.md` (commit identification, validator codes), this file.
 
 ## 4. Verification
-- VERIFIED (agent, Godot 4.7.2.stable.official.ed1daf0bf, Linux, headless): `godot --headless --path . --script res://Tests/run_tests.gd` -> 838 passed, 0 failed, 0 skipped (22900 checks). Base before the change: 814 passed.
-- VERIFIED: profiled run bit-identical to unprofiled; same solver call order; validator accepts a real profiled recording and legacy v2 recordings and rejects 23 injected malformed profiles.
-- VERIFIED (sandbox only): overhead about +4.6 % timers, +6.0 % recorded (`TESTING.md`).
-- UNVERIFIED: the owner's interactive recordings and the owner-machine overhead. The agent did not perform interactive validation.
+- VERIFIED (agent, Godot 4.7.2.stable.official.ed1daf0bf, Linux, headless): `godot --headless --path . --script res://Tests/run_tests.gd` -> exit 0, 843 passed, 0 failed, 0 skipped (22938 checks). Base before D1: 814 passed.
+- REPORTED (project owner): M2.5.4.5 was accepted and merged as PR #35; PR #36 is under owner review. The owner's interactive validation was not performed by the agent, and no interactive recording of D1 exists yet.
+- UNVERIFIED: owner-machine overhead and any real profiled recording.
 
 ## 5. Next action
-Owner: review D1, then capture at least three comparable interactive recordings with the procedure in `TESTING.md` ("Phase profiling", owner procedure) and provide them. D2 analysis starts only on an explicit assignment with those recordings; D3, D4 and Stage E are not started. M2.5.4 as a whole stays in progress.
+Owner: review this follow-up on PR #36. After D1 is accepted, capture at least three comparable interactive recordings with the procedure in `TESTING.md` ("Phase profiling") and provide them. D2, D3 and Stage E need separate explicit assignments.

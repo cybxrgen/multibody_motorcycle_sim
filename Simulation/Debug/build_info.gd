@@ -3,21 +3,26 @@ extends RefCounted
 ## value: when the commit cannot be determined the result is null with the reason, and the caller records `git_commit: null` plus `unavailable.git_commit`.
 ##
 ## Two mechanisms, tried in this order (no process is spawned and nothing is written):
-##  1. `build_info.json` in the project root: {"git_commit": "<40 hex digits>"} (also accepted: 64 digits for a SHA-256 repository). It is the launch-time /
-##     build-time stamp for a tree that has no usable `.git` (an unpacked ZIP, an exported build): Tools/write_build_info.sh writes it from `git rev-parse HEAD`.
-##     The file is git-ignored; a stamp that is not a valid hash is ignored (reported as unavailable), never trusted.
-##  2. The repository itself: `.git/HEAD` (a `ref:` line followed to its loose ref file or to `packed-refs`, or a detached hash). A `.git` FILE (`gitdir:
-##     <path>`, a linked worktree) is followed, and the shared `commondir` is searched for refs.
-## What this does NOT establish: whether the working tree has uncommitted changes (a modified file still reports the HEAD commit), or that a stamp file
-## matches the tree it sits in. Both are documented limitations (Documentation/TESTING.md, "Phase profiling").
+##  1. The repository itself: `.git/HEAD` (a `ref:` line followed to its loose ref file or to `packed-refs`, or a detached hash). A `.git` FILE (`gitdir:
+##     <path>`, a linked worktree) is followed, and the shared `commondir` is searched for refs. Readable Git metadata is authoritative: a stamp written
+##     earlier can be stale after the checkout moved, so it never overrides a commit that Git itself reports.
+##  2. `build_info.json` in the project root: {"git_commit": "<40 hex digits>"} (also accepted: 64 digits for a SHA-256 repository). It is the launch-time /
+##     build-time stamp for a tree that has no usable Git metadata (an exported build, an unpacked ZIP): Tools/write_build_info.sh writes it from
+##     `git rev-parse HEAD`. The file is git-ignored; a stamp that is not a valid hash is ignored (reported as unavailable), never trusted.
+## If neither yields a valid hash the commit is null and `reason` names every source that was tried and why it failed.
+## What this does NOT establish: whether the working tree has uncommitted changes (a modified file still reports the HEAD commit), or that a stamp
+## matches the tree it sits in (it is only used when Git metadata is unavailable). Both are documented limitations (Documentation/TESTING.md, "Phase profiling").
 
 const STAMP_FILE: String = "build_info.json"
 
 
-## Returns {"commit": String or null, "source": "build_info.json" | "git_head" | null, "reason": String} (reason is "" when the commit was found).
+## Returns {"commit": String or null, "source": "git_head" | "build_info.json" | null, "reason": String} (reason is "" when the commit was found).
 static func read(project_root: String = "res://") -> Dictionary:
 	var root: String = project_root if project_root.ends_with("/") else project_root + "/"
 	var problems: PackedStringArray = PackedStringArray()
+	var head: String = _commit_from_git(root, problems)
+	if head != "":
+		return {"commit": head, "source": "git_head", "reason": ""}
 	var stamp_path: String = root + STAMP_FILE
 	if FileAccess.file_exists(stamp_path):
 		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(stamp_path))
@@ -25,11 +30,8 @@ static func read(project_root: String = "res://") -> Dictionary:
 		if stamped is String and is_hash(stamped):
 			return {"commit": String(stamped).to_lower(), "source": STAMP_FILE, "reason": ""}
 		problems.append("%s exists but holds no valid git_commit" % STAMP_FILE)
-	var head: String = _commit_from_git(root, problems)
-	if head != "":
-		return {"commit": head, "source": "git_head", "reason": ""}
 	if problems.is_empty():
-		problems.append("no %s and no .git directory in %s" % [STAMP_FILE, root])
+		problems.append("no .git directory and no %s in %s" % [STAMP_FILE, root])
 	return {"commit": null, "source": null, "reason": "; ".join(problems)}
 
 
