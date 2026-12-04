@@ -3,7 +3,7 @@
 **Authoritative for:** the Stage D2 analysis of the owner's three interactive profiling recordings (distributions, riding / high-box-contact-workload stratification, source-code trace of the dominant costs), the ranked Stage D3 candidates with their validation requirements, and how to reproduce the analysis.
 **Belongs elsewhere:** current roadmap and next action → `PHASE_PLAN.md`; the recording procedure, test methodology and the D1 instrumentation-overhead measurement → `TESTING.md`; verified project state → `PROJECT_STATE.md`; solver and tyre design → `ARCHITECTURE.md`, `PHYSICS_CONVENTIONS.md`.
 **Update when:** new recordings are analysed, or a D3 candidate is implemented, rejected or measured (record the outcome here; rejected approaches with reasons stay here so they are not retried blindly).
-**Status:** analysis and plan delivered for owner review. Stage D2 is **not** marked complete, and nothing here is an implemented optimization. Documented as a justified exception to the seven-file documentation rule in `AGENTS.md` (owner-approved): it holds measured analysis, not milestone status or test instructions.
+**Status:** Stage D2 is accepted and merged (PR #37). Section 12 records Stage D3 candidate 1 (skip inactive hinge rows), the only D3 candidate implemented so far. Sections 0-11 are the unchanged D2 analysis; nothing there is an implemented optimization. Documented as a justified exception to the seven-file documentation rule in `AGENTS.md` (owner-approved): it holds measured analysis, not milestone status or test instructions.
 
 ## 0. Summary (read this first)
 
@@ -294,3 +294,91 @@ python3 Tools/d2_profile_analysis.py <recordings_dir>   # metadata checks, per-r
 python3 Tools/d2_profile_strata.py   <recordings_dir>   # bimodality, threshold sensitivity, independent classifier, per-run strata, phase/class/tyre medians by population, per-row-visit costs
 ```
 Both exit 0. Rank/Spearman unit tests (no recordings needed): `python3 Tools/test_d2_profile_analysis.py`. To re-run the project validator on a recording: `godot --headless --path . --script res://Tools/validate_steering_jsonl.gd -- <recording.jsonl>`. Do not commit the recordings or raw outputs.
+
+## 12. Stage D3-1 outcome: skip inactive hinge rows (§6.1, candidate 1)
+
+**Status:** implemented, measured by the implementing agent in a headless sandbox, and re-measured by the owner on the owner's machine (below); retained on that evidence. **Not accepted: acceptance and merge are the owner's decision. Interactive (riding) validation is still outstanding.** Commit and delivery identity are in `HANDOFF.md`.
+
+**Implementation.** `HingeJointConstraint` keeps its 8 rows (`rows`, identities, prepare, warm start, finish and accessors unchanged) and visits only rows that can change state. `_update_rows()` rebuilds a physical list (rows 0-4; the motor row only if `motor_enabled and motor_max_torque > 0`; both limit rows only if `limit_enabled`) and a split list (rows with `split_enabled`), in registration order, every `prepare()`. `solve_iteration()` / `solve_split_iteration()` are overridden in the hinge; `SimConstraint`, `ConstraintRow` and the solver are untouched. Before the first `prepare()` every row is visited, as before.
+
+**Equivalence evidence (exact, no tolerance).**
+- Frozen reference `Tests/reference_hinge_joint_constraint.gd` (copy of the hinge at `e539099`) and `Tests/test_hinge_active_rows.gd` (15 tests, 1,072 checks): byte equality (`var_to_bytes`; +0.0 and -0.0 differ) of all bodies, all 8 rows of every hinge and the hinge state on every step, for every motor x limit combination with static and dynamic parents, toggling (including a zero torque cap and re-enabling the motor from exactly zero), limits entering and leaving violation (split impulses), the 4-hinge motorcycle with live versus reference hinges over 420 steps (manual then PID steering), selection structure, order and row identity. Defect injection: nine dropped-row defects (physical and split) and a stale selection are detected; the unmutated control passes.
+- Documented deviations (both confined to cases that do not occur in a finite step, and tested): (a) the sign of an exactly-zero velocity component can differ, because a skipped row no longer adds +-0.0. Measured: numeric equality in 24 of 24 cases, byte-level differences in 0 of 24 (the active rows normally normalise the sign in both worlds), so this is possible but not observed. (b) With a non-finite velocity inside the solve, the reference writes NaN into its inactive rows' impulses before the step aborts; the optimized hinge leaves them at 0. Both abort with the same fault; state is byte-identical after the abort and over 120 recovery steps.
+- Whole-trajectory digest (`Tools/d3_digest_harness.gd`, per-step MD5 chain of all bodies and all constraint state): base `e539099` versus the candidate gave identical chains in 7 of 7 scenarios: ride (2400 steps), wheelie (2400), idle/fall (2400), PID steering with mode switches (1800), hard steering (1800), seeded random inputs and mode switches (3000), and an injected solver fault (1500 steps, 2 aborted steps). In these runs 22-30 % of all hinge row slots were inactive (motor off, limits off).
+- Full suite with the change: 858 passed, 0 failed, 0 skipped (24,010 checks); base 843 / 22,938.
+
+**Measured outcome (agent-run headless benchmark; NOT owner-machine validation).** Environment: Godot 4.7.stable.official.5b4e0cb0f (official Linux editor binary run `--headless`, not an export template), Linux x86_64, 1 vCPU Intel Xeon 2.1 GHz sandbox, `Tools/d3_benchmark.gd`, 1,400 steps per run of which 200 are warm-up. Fixed-step time only (no frame time or FPS was measured). Six paired repetitions, base and optimized interleaved with the order alternated per repetition. The scenarios are synthetic and are NOT the D2 recording populations: `straight` (throttle 1, no steering, motor never active), `steerwin` (throttle 1 with small steering windows; the bike topples after about 13 m), `wheelie` (throttle 1 plus 3000 N*m pitch pulses; front tyre unloaded for roughly 100 steps per pulse) and `box` (no input; the bike tips over and lies on its box contacts). The `box` run did NOT reach the D2 proxy of `box_contact.physical_us > 1000` (about 650-1100 us on this machine during the lie-down), so it is labelled "bike down", not "high box workload". A real riding workload needs the owner's interactive recording.
+
+Per-run step time, profiling OFF (microseconds per fixed step, mean of 1,200 steps after 200 warm-up steps; ratio = optimized / base for the same repetition, order alternated per repetition):
+
+| Scenario | Rep | Base mean | Optimized mean | Ratio (mean) | Base median | Optimized median | Ratio (median) |
+|---|---|---|---|---|---|---|---|
+| straight | 1 | 4225 | 4179 | 0.989 | 4072 | 3908 | 0.960 |
+| straight | 2 | 4253 | 4144 | 0.974 | 4027 | 3869 | 0.961 |
+| straight | 3 | 4423 | 4018 | 0.908 | 4092 | 3845 | 0.940 |
+| straight | 4 | 4170 | 4073 | 0.977 | 3996 | 3883 | 0.972 |
+| straight | 5 | 4209 | 5097 | 1.211 | 4070 | 4747 | 1.166 |
+| straight | 6 | 4327 | 3909 | 0.904 | 3987 | 3809 | 0.955 |
+| steerwin | 1 | 3966 | 3937 | 0.993 | 3872 | 3848 | 0.994 |
+| steerwin | 2 | 4148 | 3746 | 0.903 | 4063 | 3697 | 0.910 |
+| steerwin | 3 | 4446 | 3649 | 0.821 | 4457 | 3616 | 0.811 |
+| steerwin | 4 | 4052 | 3957 | 0.976 | 3930 | 3798 | 0.966 |
+| steerwin | 5 | 4497 | 4012 | 0.892 | 4198 | 3772 | 0.899 |
+| steerwin | 6 | 3835 | 3609 | 0.941 | 3772 | 3619 | 0.959 |
+| wheelie | 1 | 4014 | 3549 | 0.884 | 3993 | 3750 | 0.939 |
+| wheelie | 2 | 4010 | 3571 | 0.891 | 4011 | 3751 | 0.935 |
+| wheelie | 3 | 4106 | 3813 | 0.929 | 4042 | 3802 | 0.941 |
+| wheelie | 4 | 3930 | 3598 | 0.915 | 3957 | 3711 | 0.938 |
+| wheelie | 5 | 3818 | 3696 | 0.968 | 3947 | 3766 | 0.954 |
+| wheelie | 6 | 3964 | 3752 | 0.946 | 3967 | 3809 | 0.960 |
+| box | 1 | 3397 | 3504 | 1.032 | 3230 | 3020 | 0.935 |
+| box | 2 | 3364 | 3238 | 0.963 | 3232 | 3036 | 0.939 |
+| box | 3 | 4084 | 3273 | 0.802 | 3378 | 3017 | 0.893 |
+| box | 4 | 3512 | 3303 | 0.941 | 3280 | 3071 | 0.936 |
+| box | 5 | 4172 | 3200 | 0.767 | 3329 | 3029 | 0.910 |
+| box | 6 | 3483 | 3398 | 0.975 | 3250 | 3151 | 0.970 |
+
+Summary over the 6 paired repetitions (per-run step medians; spread = max/min of the per-run medians):
+
+| Scenario | Base median of medians (min-max) | Optimized median of medians (min-max) | Paired ratio median (min-max) | Optimized faster in |
+|---|---|---|---|---|
+| straight | 4048 (3987-4092) | 3876 (3809-4747) | 0.960 (0.940-1.166) | 5/6 |
+| steerwin | 3996 (3772-4457) | 3734 (3616-3848) | 0.935 (0.811-0.994) | 6/6 |
+| wheelie | 3980 (3947-4042) | 3758 (3711-3809) | 0.940 (0.935-0.960) | 6/6 |
+| box | 3265 (3230-3378) | 3032 (3017-3151) | 0.936 (0.893-0.970) | 6/6 |
+
+Profiler overhead on this sandbox (timers only vs profiling off, same tree, median of per-run means; informational):
+
+| Scenario | Tree | Off mean | Timers mean | Overhead |
+|---|---|---|---|---|
+| straight | base | 4239 | 4503 | +6.2 % |
+| straight | optimized | 4109 | 4264 | +3.8 % |
+| steerwin | base | 4100 | 4344 | +5.9 % |
+| steerwin | optimized | 3841 | 4153 | +8.1 % |
+| wheelie | base | 3987 | 4122 | +3.4 % |
+| wheelie | optimized | 3647 | 3754 | +2.9 % |
+| box | base | 3498 | 3801 | +8.7 % |
+| box | optimized | 3288 | 3553 | +8.1 % |
+
+Per-class attribution (timers on, 3 repetitions, median of runs, microseconds per step): hinge physical 611 -> 431 (straight), 621 -> 454 (steerwin), 606 -> 411 (wheelie), 611 -> 417 (box); hinge split 437 -> 392, 442 -> 411, 421 -> 383, 442 -> 395; hinge prepare 96 -> 105, 97 -> 105, 92 -> 96, 93 -> 102 (the cost of rebuilding the lists). The profiled core step fell by 240, 185, 358 and 241 us. The saving follows the share of skipped rows (about 30 % of hinge row slots) and amounts to roughly 4-8 % of the whole step in these runs.
+
+**Owner-machine results (REPORTED by the owner; the agent did not run them; the raw output files `bench_off.txt` and `bench_timers.txt` were supplied by the owner and analysed by the agent).** Machine: AMD Ryzen 5 2600, Windows 10 Pro, Godot 4.7.2.stable.official.ed1daf0bf, `--headless`, the same `Tools/d3_digest_harness.gd` and `Tools/d3_benchmark.gd` on a base tree (`e539099`) and a candidate tree (`e539099` plus the D3-1 patch applied with `git am`), same scenarios and procedure as above (`TESTING.md`, Stage D3 validation).
+- Digest harness: base versus candidate IDENTICAL in 7 of 7 scenarios (ride, wheelie, idle, pid, hardsteer, random, fault), on the owner's Godot build and CPU. (Chain values are build-specific and are not recorded here; only base-versus-candidate equality is meaningful.)
+- Benchmark, profiling off, 6 paired repetitions, order alternated, fixed-step time only (frame time and FPS not measured). `final_z` was identical for base and candidate in all 24 pairs, i.e. both trees ran the same trajectory.
+
+| Scenario | Base median of per-run medians (min-max), us | Optimized (min-max), us | Paired median ratio (min-max) | Gain | Optimized faster in |
+|---|---|---|---|---|---|
+| straight | 9,407 (9,380-9,583) | 8,916 (8,864-9,036) | 0.946 (0.942-0.955) | 5.4 % (492 us) | 6/6 |
+| steerwin | 9,202 (9,187-9,250) | 8,742 (8,713-8,806) | 0.950 (0.942-0.957) | 5.0 % (460 us) | 6/6 |
+| wheelie | 9,256 (9,218-9,283) | 8,822 (8,743-8,877) | 0.953 (0.942-0.959) | 4.7 % (434 us) | 6/6 |
+| box (bike down) | 7,798 (7,739-7,896) | 7,327 (7,275-7,393) | 0.938 (0.923-0.950) | 6.2 % (472 us) | 6/6 |
+
+- The per-run mean ratio gives the same picture (median 0.941-0.953, worst single pair 0.975). The per-run p95 step time also improves (median ratios 0.945-0.968); individual p95 pairs are noisy (one `wheelie` pair at 1.006), so p95 is supporting evidence only. The owner-machine run-to-run spread (about 1-3 % of the median) is much smaller than the gain, unlike in the agent's 1-vCPU sandbox.
+- Per-class attribution, timers on, 3 repetitions, median of runs, microseconds per step (base -> optimized): hinge physical 1,416 -> 996 (straight), 1,405 -> 1,003 (steerwin), 1,416 -> 988 (wheelie), 1,419 -> 997 (box), about -30 %; hinge split 1,027 -> 928, 1,039 -> 933, 1,027 -> 918, 1,057 -> 962; hinge prepare 209 -> 223, 208 -> 223, 209 -> 223, 213 -> 227 (the list rebuild, about +14 us); profiled core step 9,627 -> 9,154, 9,397 -> 8,916, 8,916 -> 8,362, 8,295 -> 7,786.
+- Profiler overhead on the owner's machine (timers versus off, per-run mean, informational): +4.6 % to +7.5 % across the eight scenario/tree combinations.
+- Absolute step times on the owner's machine (about 9 ms) are about twice the agent sandbox's (about 4 ms) in these headless runs; this is a property of that machine and build, not a regression (base and candidate are measured on the same machine). The scenarios remain synthetic, and the `box` run was not checked against the D2 high-box proxy (`box_contact.physical_us > 1000`).
+- NOT DONE: owner interactive riding recording with the candidate; D2 riding population comparison; frame time/FPS.
+
+**Decision.** Retained: the hinge-class improvement is repeatable (physical time down by about 30 % in both environments), the whole-step median is faster in all four scenarios in both environments (agent sandbox: paired median ratio 0.935-0.960, faster in 5-6 of 6 pairs; owner machine: 0.938-0.953, faster in 6 of 6 pairs in every scenario) and no scenario regressed. The sandbox spread is large (single runs between 0.81 and 1.21 of base), so the sandbox figure is only a few percent; the owner-machine figure, about 5 % of the fixed step, is the better estimate. Acceptance and merge remain the owner's decision. Profiler overhead in the table is informational (3 repetitions) and is not a claim about the owner's machine.
+
+**Revised understanding.** The hinge is a modest part of the step (about 1,150 us of about 4,100 us in the base: prepare, physical and split); skipping its inactive rows removes roughly a fifth of that. The remaining D3 candidates (D3-2 to D3-5) were not attempted here.

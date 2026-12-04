@@ -307,6 +307,13 @@ Measured values come from earlier agents' experiments and are REPORTED unless re
 - Visual inspection so far: the superseded M2.5.1.2 wireframe design and, in M2.5.4.3, the camera, grid and HUD panel of the motorcycle scene, all from software-rendered screenshots (none for M2.5.2); the rest of the presentation/debug code and scenes have no automated tests.
 - A GDScript runtime error aborts the whole test run (engine limitation); treat as failure.
 
+### Stage D3-1: skip inactive hinge rows (implemented, delivered for owner review, not accepted)
+- VERIFIED (the implementing agent's local runs, branch `m2/d3-1-skip-inactive-hinge-rows` on `main` `e539099`, Godot 4.7.stable.official.5b4e0cb0f, Linux x86_64, headless, 1 vCPU sandbox): baseline suite on the unchanged base 843 passed, 0 failed, 0 skipped (22,938 checks); with the change 858 passed, 0 failed, 0 skipped (24,010 checks). New: `Tests/reference_hinge_joint_constraint.gd` (frozen reference) and `Tests/test_hinge_active_rows.gd` (15 tests, 1,072 checks).
+- VERIFIED: the hinge visits only active rows (see `PROFILE_ANALYSIS_D2.md` section 12); bit-identical to the frozen hinge in the equivalence tests and to the base tree in 7 whole-trajectory digest scenarios; two documented deviations (sign of exact-zero velocity components, NaN in skipped rows before an aborted step), neither observed in a finite step.
+- VERIFIED (agent-run headless benchmark, 1-vCPU sandbox, not the owner's machine): whole-step median 4-6 % lower on four synthetic scenarios; hinge physical time about 30 % lower. Fixed-step time only; frame time and FPS not measured.
+- REPORTED (owner-run on AMD Ryzen 5 2600, Windows 10 Pro, Godot 4.7.2.stable.official.ed1daf0bf, headless; raw output supplied by the owner and analysed by the agent, not run by the agent): digest harness IDENTICAL base versus candidate in 7 of 7 scenarios; whole-step fixed-step median 4.7-6.2 % lower (paired median ratio 0.938-0.953, optimized faster in 6 of 6 pairs in every scenario, identical trajectories); hinge physical time about 30 % lower. Details: `PROFILE_ANALYSIS_D2.md` section 12.
+- NOT DONE / UNVERIFIED: owner interactive (riding) validation, comparison on the D2 riding population, frame time/FPS, D3-2 to D3-5, Stage E. The "high box workload" proxy (`box_contact.physical_us > 1000`) was not reached by the synthetic fall scenario.
+
 ## Important unresolved architectural issues
 - Solver strategy for stiff, fast or high-mass-ratio systems (block solve vs sub-stepping vs re-linearization) is undecided; it matters for fast-spinning bodies such as the M2.1 wheels (measured only up to ~7 rad/s relative spin), where the frozen-Jacobian error above grows.
 - Float32 vs double-precision build is undecided.
