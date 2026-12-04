@@ -13,7 +13,7 @@ M2.5.4 Stage D2 — interactive profile analysis; PR #37 review follow-up: (1) S
 
 ## 3. Deliverables
 - Report: `Documentation/PROFILE_ANALYSIS_D2.md` (§0 summary, §4 classification, §5.1–5.3, §10 limitations, §11 reproduction updated).
-- Analysis scripts: `Tools/d2_profile_analysis.py` (average-tie ranks; body behind `main()` so the rank functions are importable; printed output otherwise unchanged), `Tools/d2_profile_strata.py` (docstring only: primary classifier described as a timing proxy).
+- Analysis scripts: `Tools/d2_profile_analysis.py` (average-tie ranks; body behind `main()` so the rank functions are importable; printed output otherwise unchanged), `Tools/d2_profile_strata.py` (terminology only: the primary classifier is a timing-based workload classification; output labels, headings and column names use `high-box-workload` / `below-threshold` (columns `high_box_workload_n`, `high_box_workload_%`, `first_high_box_workload_step`) instead of `fallen` / `riding`; threshold, computations and numbers unchanged).
 - Tests: `Tools/test_d2_profile_analysis.py` (15 tests: no ties, repeated values, all-equal, binary, three-valued, ties on both sides, permutation invariance, hand-derived and brute-force reference values, regression guard against the old double-`argsort`).
 - `PHASE_PLAN.md`: "No D4 or later sub-stage is currently defined; D3 is the next stage" and the classification wording (no other roadmap change).
 - Inputs (owner-provided, NOT committed): `motorcycle_run_20261203T130957Z_b3f81541.jsonl`, `motorcycle_run_20261203T131045Z_14b87409.jsonl`, `motorcycle_run_20261203T131131Z_9301c159.jsonl`. VERIFIED: their SHA-256 match the values in report §1.
@@ -21,7 +21,7 @@ M2.5.4 Stage D2 — interactive profile analysis; PR #37 review follow-up: (1) S
 ## 4. Verification (all run by this agent, Linux sandbox, Python 3 + NumPy)
 - `python3 Tools/test_d2_profile_analysis.py` → exit 0, 15 passed, 0 failed.
 - `python3 Tools/d2_profile_analysis.py <recordings_dir>` → exit 0.
-- `python3 Tools/d2_profile_strata.py <recordings_dir>` → exit 0; output byte-identical to the previous version (it computes no ranks), so all strata, threshold and classification figures are unchanged.
+- `python3 Tools/d2_profile_strata.py <recordings_dir>` → exit 0; output labels and headings deliberately changed (`fallen`/`riding` → `high-box-workload`/`below-threshold`), so the text is no longer byte-identical to the pre-correction version; every numeric value on all 87 output lines was compared against the pre-correction run and matches (1,774 high-box-workload steps of 9,629, 327 steps between 500 and 1,000 µs, threshold 1,000 µs), and the output contains no `fallen` or `riding`.
 - `python3 -m py_compile Tools/d2_profile_analysis.py Tools/d2_profile_strata.py Tools/test_d2_profile_analysis.py` → exit 0.
 - `git diff --check` → exit 0.
 - Old versus new analysis output was diffed: only Spearman lines changed. Report figures checked against the new output: |roll| +0.322, sim_time +0.284, throttle −0.241 (was −0.252), brake −0.006 (was −0.138), steering −0.018 (was −0.115) vs step total.
