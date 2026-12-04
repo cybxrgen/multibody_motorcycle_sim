@@ -1,13 +1,13 @@
 # M2.5.4 Stage D2 — Interactive Profile Analysis and Stage D3 Optimization Plan
 
-**Authoritative for:** the Stage D2 analysis of the owner's three interactive profiling recordings (distributions, riding / box-contact-active stratification, source-code trace of the dominant costs), the ranked Stage D3 candidates with their validation requirements, and how to reproduce the analysis.
+**Authoritative for:** the Stage D2 analysis of the owner's three interactive profiling recordings (distributions, riding / high-box-contact-workload stratification, source-code trace of the dominant costs), the ranked Stage D3 candidates with their validation requirements, and how to reproduce the analysis.
 **Belongs elsewhere:** current roadmap and next action → `PHASE_PLAN.md`; the recording procedure, test methodology and the D1 instrumentation-overhead measurement → `TESTING.md`; verified project state → `PROJECT_STATE.md`; solver and tyre design → `ARCHITECTURE.md`, `PHYSICS_CONVENTIONS.md`.
 **Update when:** new recordings are analysed, or a D3 candidate is implemented, rejected or measured (record the outcome here; rejected approaches with reasons stay here so they are not retried blindly).
 **Status:** analysis and plan delivered for owner review. Stage D2 is **not** marked complete, and nothing here is an implemented optimization. Documented as a justified exception to the seven-file documentation rule in `AGENTS.md` (owner-approved): it holds measured analysis, not milestone status or test instructions.
 
 ## 0. Summary (read this first)
 
-1. **The recordings mix two populations.** About 18 % of steps (1,774 of 9,629) have the chassis/fork/swingarm collision boxes in active ground contact, i.e. the motorcycle is **down**. Those steps cause **about 80 % of all over-budget steps** (781 of 983). The riding-only distribution is median **7,197 µs**, P95 **7,749 µs**, P99 **8,936 µs**, and only **2.6 %** of riding steps exceed the 8,333 µs budget. The combined P95/P99 (8,941 / 9,908 µs) therefore mostly describe crash segments, not normal operation. Use the riding-only figures for normal operating performance.
+1. **The recordings mix two populations.** About 18 % of steps (1,774 of 9,629) are **high box-contact-workload steps**: their measured box-contact physical time exceeds 1,000 µs (`profile.classes.box_contact.physical_us`), i.e. unusually high box-contact processing cost. This is a timing proxy, not a measured count of active collision-box corners; the physical state behind it is inferred — most of these steps coincide with the motorcycle being down (independent attitude/height cross-check, §4). Those steps account for **about 80 % of all over-budget steps** (781 of 983). The riding-only distribution is median **7,197 µs**, P95 **7,749 µs**, P99 **8,936 µs**, and only **2.6 %** of riding steps exceed the 8,333 µs budget. The combined P95/P99 (8,941 / 9,908 µs) are therefore dominated by the high-box-workload steps (inferred to be mostly crash segments), not normal operation. Use the riding-only figures for normal operating performance.
 2. **Box-contact physical timing is bimodal, not a tail** (§5): about 120 µs when no corner is active, 2.1–5.3 ms when corners are active. It is workload, not a defect and not an ordinary performance tail.
 3. **Even riding-only, the median step uses 86 % of the 120 Hz budget** (profiled). At a 60 Hz display, two steps per frame cost about 14.4 ms of a 16.7 ms frame, which is why interactive FPS (median 48) is below 60 while the simulation median is under budget.
 4. **Where the riding step goes** (median µs, profiled): solver physical 3,853, solver prepare 1,748, solver split 1,344; everything else about 250. Per-row-visit cost is about 1.2–1.7 µs for hinge/prismatic rows and about 1.6 µs per tyre normal row — interpreted GDScript row updates dominate, with no single anomalous class.
@@ -47,21 +47,21 @@ These are **profiled, interactive** timings (timers and JSONL recorder active). 
 | Run 3 all | 3,806 | 7,326 | 9,252 | 10,544 | 12,087 | — |
 | **Combined all** | 9,629 | 7,241 | 8,941 | 9,908 | 12,757 | 983 (10.2 %) |
 | **Combined riding** | 7,855 | **7,197** | **7,749** | **8,936** | — | 202 (2.6 %) |
-| Combined box-active | 1,774 | 8,206 | 9,885 | 10,803 | — | 781 (44.0 %) |
+| Combined high-box-workload | 1,774 | 8,206 | 9,885 | 10,803 | — | 781 (44.0 %) |
 
 Per run (primary classifier, §4):
 
-| Run | Riding n | Riding median / P95 / P99 | Riding over budget | Box-active n (share) | Box-active median / P95 / P99 | Share of run's over-budget steps that are box-active |
+| Run | Riding n | Riding median / P95 / P99 | Riding over budget | High-box-workload n (share) | High-box-workload median / P95 / P99 | Share of run's over-budget steps that are high-box-workload |
 |---|---:|---|---:|---:|---|---:|
 | 1 | 2,275 | 7,105 / 7,556 / 7,942 | 0.5 % (11) | 355 (13.5 %) | 8,318 / 9,056 / 10,181 | 93.7 % |
 | 2 | 2,764 | 7,172 / 8,113 / 9,131 | 4.7 % (129) | 429 (13.4 %) | 8,059 / 9,151 / 10,389 | 53.6 % |
 | 3 | 2,816 | 7,290 / 7,766 / 8,892 | 2.2 % (62) | 990 (26.0 %) | 8,166 / 10,443 / 10,934 | 88.3 % |
 
-Run 3 has the largest box-active share and the largest combined tail; run 2 has the largest *riding* tail (see §5.3).
+Run 3 has the largest high-box-workload share and the largest combined tail; run 2 has the largest *riding* tail (see §5.3).
 
 ### 3.2 Phases, µs per step, median / P95
 
-| Phase | Riding | Box-active | Combined all |
+| Phase | Riding | High-box-workload | Combined all |
 |---|---:|---:|---:|
 | Solver prepare | 1,748 / 1,945 | 1,564 / 1,775 | 1,734 / 1,916 |
 | Solver physical | 3,853 / 4,214 | 5,102 / 6,425 | 3,879 / 5,590 |
@@ -82,7 +82,7 @@ Per-run phase medians are within about 3 % of each other (solver physical 3,813 
 | Rear tyre patch | 448 (riding 452) | 1,076 | 115 |
 | Box contact (32, 96 rows) | 552 (riding 548) | 121 (riding 120) | 114 |
 
-Hinge, prismatic and rear-tyre medians agree between runs within about 3 % (hinge physical 1,056 / 1,064 / 1,084 µs): stable costs. Box-active steps differ only in box contact (physical 2,155, prepare 640, split 182 µs median) and in the front tyre (§3.4). Class times add up exactly to the solver phase times; there is no hidden remainder.
+Hinge, prismatic and rear-tyre medians agree between runs within about 3 % (hinge physical 1,056 / 1,064 / 1,084 µs): stable costs. High-box-workload steps differ only in box contact (physical 2,155, prepare 640, split 182 µs median) and in the front tyre (§3.4). Class times add up exactly to the solver phase times; there is no hidden remainder.
 
 ### 3.4 Tyre sub-phases, µs per step, median (combined all; riding in brackets)
 
@@ -103,21 +103,21 @@ Hinge, prismatic and rear-tyre medians agree between runs within about 3 % (hing
 - *Split stage* has no sub-timers; it is `super.solve_split_iteration()` over rows whose split channel is enabled (bottomed samples only).
 Do not add any tyre sub-phase to class or phase totals.
 
-Front active rows are 0 on 2.8 % of riding steps (front wheel unloaded) and on 43.5 % of box-active steps; this is why front tyre costs drop in the box-active population.
+Front active rows are 0 on 2.8 % of riding steps (front wheel unloaded) and on 43.5 % of high-box-workload steps; this is why front tyre costs drop in the high-box-workload population.
 
 ### 3.5 Simulation step versus frame and FPS (all runs, 3,339 frames)
 
 Frame time median 20.8 ms, P95 48.1 ms, P99 91.9 ms, max 122 ms; FPS median 48 (51.6 % of frames below 50 FPS, 6.3 % below 30 FPS). Steps per frame: 2 in 1,673 frames, 3 in 1,295, 4–9 in 266, **10 (the cap) in 105 frames (3.1 %)**. Simulation time dropped by the cap: 0.108 s, 0.092 s, 0.442 s per run. `script_ms` median 19.4 ms. With VSync at 60 Hz a frame needs two 120 Hz steps; at 7.2 ms each that is about 14.4 ms of the 16.7 ms frame, leaving little for script, rendering and the recorder. Frame time is **not** the step time and no FPS conclusion is drawn from step timing alone.
 
-## 4. Riding versus box-contact-active populations (prominent finding)
+## 4. Riding versus high box-contact-workload populations (prominent finding)
 
-**Classification.** A step is *box-active* when `profile.classes.box_contact.physical_us` > 1,000 µs; otherwise *riding*. This is a timing-based label for a workload state: it means one or more of the 32 box-ground corner contacts are active (§5.1), which in these recordings coincides with the motorcycle being down. To avoid circularity it was cross-checked with a non-timing classifier.
+**Classification (primary, unchanged).** A step is *high-box-workload* (high box-contact workload) when `profile.classes.box_contact.physical_us` > 1,000 µs; otherwise it is labelled *riding*. **What is measured** is only the box-contact physical-stage time. The threshold identifies steps with unusually high box-contact processing cost; it does **not** directly establish how many of the 32 box-ground corners are active, and it does not prove that the motorcycle is fallen in every classified step. **What is inferred:** from the source trace (§5.1) high physical time requires active corners (inactive corners cost ≈ 0.19 µs each), and the independent cross-check below shows these steps have a large roll angle or low chassis height, i.e. most are steps with the motorcycle down. The labels *riding* and *high-box-workload* are therefore workload labels; "riding" and "fallen" are interpretations of them. Conversely, the *riding* label does not guarantee zero box contact: the **327 steps between 500 and 1,000 µs** represent lower-contact-workload states (consistent with few corners active) but are classified as riding under the primary threshold.
 
-**Independent cross-check** (`|roll_angle|` > 0.8 rad or chassis y < 0.40 m): the primary class is a strict subset (no box-active step has roll ≤ 0.8 and y ≥ 0.40); 94.9–96.2 % overall agreement. The disagreeing 368–490 steps are steps with a large attitude but no corner contact (falling or leaning, not yet touching). Box-active steps have |roll| median 1.19 rad (min 1.06); riding steps |roll| median 0.12 rad. Riding-population chassis height is about 0.52 m versus about 0.26 m box-active.
+**Independent cross-check, non-timing** (`|roll_angle|` > 0.8 rad or chassis y < 0.40 m): the primary class is a strict subset (no high-box-workload step has roll ≤ 0.8 and y ≥ 0.40); 94.9–96.2 % overall agreement. The disagreeing 368–490 steps are steps with a large attitude but no corner contact (falling or leaning, not yet touching). High-box-workload steps have |roll| median 1.19 rad (min 1.06); riding steps |roll| median 0.12 rad. Riding-population chassis height is about 0.52 m versus about 0.26 m high-box-workload.
 
 **Threshold sensitivity** (`Tools/d2_profile_strata.py`, section 2):
 
-| Threshold µs | Box-active steps (share) | Riding median / P95 / P99 | Riding over budget | Box-active over budget | Over-budget steps that are box-active |
+| Threshold µs | High-box-workload steps (share) | Riding median / P95 / P99 | Riding over budget | High-box-workload over budget | Over-budget steps that are high-box-workload |
 |---:|---:|---|---:|---:|---:|
 | 200 | 2,134 (22.2 %) | 7,201 / 7,704 / 8,932 | 2.5 % | 37.2 % | 80.8 % |
 | 300 | 2,113 (21.9 %) | 7,201 / 7,711 / 8,946 | 2.5 % | 37.5 % | 80.6 % |
@@ -127,21 +127,31 @@ Frame time median 20.8 ms, P95 48.1 ms, P99 91.9 ms, max 122 ms; FPS median 48 (
 | 2,000 | 1,378 (14.3 %) | 7,195 / 7,846 / 8,929 | 2.5 % | 56.2 % | 78.7 % |
 | 3,000 | 208 (2.2 %) | 7,233 / 8,785 / 9,282 | 8.2 % | 100 % | 21.2 % |
 
-The conclusion is **insensitive to the threshold from 200 to 2,000 µs** (riding median varies by ≤ 11 µs, riding P95 by ≤ 142 µs, box-active share of over-budget steps 78.7–80.8 %). At 3,000 µs the split no longer separates the populations (it only isolates the most-contact steps), so values ≥ 3,000 µs are not a valid classifier. The 327 steps between 500 and 1,000 µs are low-contact states (few corners active) and sit in the valley between the two modes; only 11 steps lie between 300 and 500 µs.
+The conclusion is **insensitive to the threshold from 200 to 2,000 µs** (riding median varies by ≤ 11 µs, riding P95 by ≤ 142 µs, high-box-workload share of over-budget steps 78.7–80.8 %). At 3,000 µs the split no longer separates the populations (it only isolates the most-contact steps), so values ≥ 3,000 µs are not a valid classifier. The 327 steps between 500 and 1,000 µs are lower-contact-workload states (box-contact processing well above the all-inactive ≈ 120 µs level, consistent with few corners active) that sit in the valley between the two modes and are classified as *riding* under the primary threshold; moving them (the 500 µs row) changes the riding median by 5 µs and the riding P95 by 35 µs. Only 11 steps lie between 300 and 500 µs. No secondary classification replaces the primary one; the table above is the sensitivity analysis.
 
-**Interpretation.** Normal operating performance should be judged on the riding-only distribution; the combined distribution is kept for completeness. The box-active population is real simulation workload (a crashed motorcycle sliding on its boxes is still simulated, and a user can crash it), so it must not be discarded — but it is a different workload from riding, mostly caused by one class (§5.1), and should be benchmarked separately in D3.
+**Interpretation.** Normal operating performance should be judged on the riding-only distribution (the steps below the box-contact workload threshold); the combined distribution is kept for completeness. The high-box-workload population is real simulation workload (inferred to be mostly a crashed motorcycle sliding on its boxes, which is still simulated and which a user can cause), so it must not be discarded — but it is a different workload from riding, mostly caused by one class (§5.1), and should be benchmarked separately in D3.
 
 ## 5. Outliers, tail and workload variation
 
 ### 5.1 Why box-contact physical timing is bimodal
 Source trace (`Simulation/Motorcycle/box_ground_contact.gd`): `prepare()` calls `refresh()`; the corner is *active* iff `gap <= activation_distance (0.05 m) + approach * dt`. An inactive corner sets `contact_active = false`, zeroes its rows' effective mass and returns; its `solve_iteration()` / `solve_split_iteration()` / `finish()` then return immediately (a function call and a flag test). An active corner runs `ContactConstraint.prepare()` and, in every one of the 20 physical iterations, the normal row plus the coupled friction block. The constraint set is fixed (32 constraints, 96 rows every step), so *which corners are active* is the only workload variable.
-Measured: physical median 120 µs ≈ 0.19 µs per corner-visit (all inactive); active population median 2,155 µs (P99 about 3.7 ms, max 5.3 ms). The distribution has a 20× gap (steps below 300 µs: 7,516; between 300 and 1,000 µs: 338; above: 1,775), the high mode occurs only late in each run (first box-active step at about 18.9 s, 22.0 s and 23.2 s of simulated time; step indices 2,252 / 2,541 / 2,767), while box-active steps have `box_contact.prepare` 640 vs 548 µs and `split` 182 vs 113 µs. In the high mode other fixed-workload classes (hinge, prismatic) are unchanged (hinge physical 1,074 vs 1,069 µs), which excludes a global slowdown, and the instrumentation chain is the same on both modes. **Conclusion: workload state change (corners becoming active), not a code-path defect and not instrumentation behavior.** No defect is inferred from the distribution. It is a mode switch, so P95/P99 of the combined data are not a meaningful "tail" for this class.
+Measured: physical median 120 µs ≈ 0.19 µs per corner-visit (all inactive); high-workload mode median 2,155 µs (P99 about 3.7 ms, max 5.3 ms). The distribution has a 20× gap (steps below 300 µs: 7,516; between 300 and 1,000 µs: 338; above: 1,775), the high mode occurs only late in each run (first high-box-workload step at about 18.9 s, 22.0 s and 23.2 s of simulated time; step indices 2,252 / 2,541 / 2,767), while high-box-workload steps have `box_contact.prepare` 640 vs 548 µs and `split` 182 vs 113 µs. In the high mode other fixed-workload classes (hinge, prismatic) are unchanged (hinge physical 1,074 vs 1,069 µs), which excludes a global slowdown, and the instrumentation chain is the same on both modes. **Conclusion: a workload state change (inferred from the source trace: corners becoming active), not a code-path defect and not instrumentation behavior.** The recordings do not carry a per-step count of active corners, so this mapping is inferred, not measured. No defect is inferred from the distribution. It is a mode switch, so P95/P99 of the combined data are not a meaningful "tail" for this class.
 
-### 5.2 Box-active workload changes more than box contact
-Front tyre active rows fall from median 28 to 8 and front tyre physical from 1,343 to 622 µs; in the box-active population solver physical median rises to 5,102 µs only because box contact (+2.0 ms) outweighs the front tyre saving (−0.7 ms). Throttle is 0 and speed lower in box-active steps. These are correlations (hypotheses about state), not causes.
+### 5.2 High-box-workload workload changes more than box contact
+Front tyre active rows fall from median 28 to 8 and front tyre physical from 1,343 to 622 µs; in the high-box-workload population solver physical median rises to 5,102 µs only because box contact (+2.0 ms) outweighs the front tyre saving (−0.7 ms). Throttle is 0 and speed lower in high-box-workload steps. These are correlations (hypotheses about state), not causes.
 
 ### 5.3 Riding-only tail
-Riding-only over-budget steps are 11 / 129 / 62 (runs 1 / 2 / 3). In runs 2 and 3 the over-budget riding steps show an elevation in **every** class (+10 % to +28 %), about +27 % in the fixed-workload ones (hinge physical 1,359 vs 1,062 µs and prismatic 307 vs 240 µs in run 2; row counts are constant), and +22–24 % in the step total. Uniform inflation of constant-workload classes is the signature of system-wide timing disturbance (scheduler, frequency, background load) rather than a workload change; this is an observation, not proof, and the recordings cannot separate OS jitter from, e.g., GC or driver stalls. Run 1's riding tail is nearly absent (0.5 %). Riding step cost correlates weakly with state (Spearman with |roll| +0.32, throttle −0.25, sim_time +0.28 over all steps) but these partly reflect box-active steps being late in each run; no correlation is treated as causal.
+Riding-only over-budget steps are 11 / 129 / 62 (runs 1 / 2 / 3). In runs 2 and 3 the over-budget riding steps show an elevation in **every** class (+10 % to +28 %), about +27 % in the fixed-workload ones (hinge physical 1,359 vs 1,062 µs and prismatic 307 vs 240 µs in run 2; row counts are constant), and +22–24 % in the step total. Uniform inflation of constant-workload classes is the signature of system-wide timing disturbance (scheduler, frequency, background load) rather than a workload change; this is an observation, not proof, and the recordings cannot separate OS jitter from, e.g., GC or driver stalls. Run 1's riding tail is nearly absent (0.5 %). Step cost correlates weakly with state over all 9,629 steps (Spearman with average ranks for ties, `Tools/d2_profile_analysis.py`; table below). These correlations partly reflect high-box-workload steps being late in each run, and no correlation is treated as causal.
+
+| Signal (distinct values) | vs `total_us` | vs box-contact physical | vs solver physical |
+|---|---:|---:|---:|
+| \|roll\| (continuous) | +0.322 | +0.486 | +0.357 |
+| sim_time (continuous) | +0.284 | +0.503 | +0.303 |
+| throttle (2: 0 / 1) | −0.241 | −0.467 | −0.282 |
+| brake (2: 0 / 1) | −0.006 | −0.056 | −0.028 |
+| steering input (3: −1 / 0 / +1) | −0.018 | +0.028 | −0.016 |
+
+Throttle, brake and steering input are recorded inputs with only two or three distinct values (throttle 0 / 1: 3,614 / 6,015 steps; brake 801 steps at 1; steering −1 / 0 / +1: 1,052 / 7,377 / 1,200). The earlier D2 delivery ranked them with arbitrary unique ranks, which is not valid Spearman for tied data and gave throttle −0.252, brake −0.138 and steering −0.115 against step total. With correct tie handling, throttle remains a weak negative association (−0.24; throttle is 0 in most high-box-workload steps, §5.2), while brake and steering show **no** association with step cost (|ρ| ≤ 0.06). For a binary input, the Spearman coefficient is only a monotone ordering of two groups; read it as "throttle-off steps are on average costlier", not as a dose-response relation. Continuous signals (|roll|, sim_time) changed by ≤ 0.002 because they have almost no ties.
 
 ### 5.4 Other workload notes
 Steering motor enabled on 23.4 % of steps; hinge physical median is 1,075 µs motor-on versus 1,068 µs motor-off, consistent with inactive motor rows costing the same as active ones (§6.1). Hinge, prismatic and rear tyre costs have narrow distributions (P95/median 1.06–1.13); the front tyre and its aggregate vary with active rows (28 median, up to 42).
@@ -249,20 +259,20 @@ Ranked by expected whole-step benefit, diagnosis confidence, implementation risk
 - Merging or removing the tangential re-seat/apply calls or the finiteness checks (changes numerics or physical safeguards).
 - Culling box-corner `refresh()` for distant corners (changes observable state).
 - Any broad solver rewrite or language port.
-- Treating the combined P95/P99 as a target: it is dominated by the box-active workload (§4).
+- Treating the combined P95/P99 as a target: it is dominated by the high-box-workload workload (§4).
 
 ## 8. Risks and required physical-equivalence tests (all candidates)
 - Keep arithmetic and its order, so equivalence is **exact**, following `TESTING.md` (frozen `reference_*.gd` copies in `Tests/`, `var_to_bytes` comparison, fixed seeds, defect injection). State per test whether signed zero is compared (`==` versus bytes).
-- Compare relevant body poses and velocities, constraint accumulated and split impulses, warm-start data (including the tyre's carried tangential impulse and the box contacts' friction impulse), row counts and order, and per-step digests over whole trajectories for riding, wheelie/unloaded-front, and box-active scenarios, not just chassis position.
+- Compare relevant body poses and velocities, constraint accumulated and split impulses, warm-start data (including the tyre's carried tangential impulse and the box contacts' friction impulse), row counts and order, and per-step digests over whole trajectories for riding, wheelie/unloaded-front, and high-box-workload scenarios, not just chassis position.
 - Cover fault and abort paths (non-finite input, `reset_warm_start()` after an aborted step) for every candidate that changes which rows are visited.
 - Preserve: 432 tyre samples per wheel, 20 + 20 iterations, constraint registration order, 120 Hz, tolerances and safeguards.
 - Keep each candidate in its own change so a regression is attributable; ranks 2 and 4 touch the same loop and must be sequenced.
 
 ## 9. Reproducible benchmark plan for D3
-1. **Headless simulation benchmark** (separate from interactive FPS): `Tools/profile_overhead_benchmark.gd` pattern (`godot --headless --path . --script res://Tools/profile_overhead_benchmark.gd -- --steps=2000 --warmup=300 --reps=7`), extended in D3 with per-phase and per-constraint-class timings and with three scenarios — riding, front-unloaded, box-active — because the populations differ (§4). Record the build (debug versus release template), machine and Godot version.
+1. **Headless simulation benchmark** (separate from interactive FPS): `Tools/profile_overhead_benchmark.gd` pattern (`godot --headless --path . --script res://Tools/profile_overhead_benchmark.gd -- --steps=2000 --warmup=300 --reps=7`), extended in D3 with per-phase and per-constraint-class timings and with three scenarios — riding, front-unloaded, high-box-workload — because the populations differ (§4). Record the build (debug versus release template), machine and Godot version.
 2. **Repetitions:** ≥ 3 (use 7) before and after each candidate, rotated order, same machine; report median, min, max and spread of each stage, not a single best.
 3. **Per-phase and per-class timing** for every run, compared per row-iteration where active rows vary.
-4. **Interactive confirmation:** repeat the owner's interactive recording procedure (`TESTING.md`) after each accepted batch; riding-only and box-active results reported separately; frame time and FPS reported separately from step time.
+4. **Interactive confirmation:** repeat the owner's interactive recording procedure (`TESTING.md`) after each accepted batch; riding-only and high-box-workload results reported separately; frame time and FPS reported separately from step time.
 5. **Profiler overhead:** the supplied recordings were captured with profiling on and do not establish uninstrumented cost. The D1 overhead figures (`TESTING.md`) came from a different machine and are **not** applied to the owner's machine here. Measure the overhead on the owner's hardware (the existing overhead benchmark, configurations off / timers / recorded / recnoprof) before quoting uninstrumented gains.
 6. Acceptance remains the M2.5.4 criterion: lower simulation-step cost with the accepted M2.5.3 behavior preserved; no arbitrary percentage target is set before the first candidate is measured.
 
@@ -270,8 +280,8 @@ Ranked by expected whole-step benefit, diagnosis confidence, implementation risk
 - Timings are profiled interactive release-build measurements on one machine; workloads differ between runs; no uninstrumented step cost or profiler overhead on the owner's hardware is known.
 - Attribution inside the tyre sampling and row-building timers (allocation versus arithmetic) and inside the hinge and tyre iteration loops (per-statement cost) is not available from the recordings; §6.6 micro-benchmark numbers are sandbox indicators from a throwaway script, not reproducible from the repository, and not savings estimates.
 - The riding-only tail in runs 2 and 3 looks like system-wide jitter (§5.3) but this cannot be proven from the data; whether the roughly 27 % inflation of fixed-workload classes has an OS or GC cause is unresolved.
-- The classification is timing-based (with a non-timing cross-check); steps between 500 and 1,000 µs are low-contact states and are labelled riding at the default threshold.
-- Why one run (run 3) spent 26 % of its steps with the motorcycle down, and whether D3 should treat the crashed state as a first-class benchmark scenario, is an owner decision.
+- The primary classification is a timing proxy (high box-contact processing cost), not a measured count of active corners or a measured fallen state; the fallen interpretation rests on the source trace and the non-timing attitude/height cross-check. The 327 steps between 500 and 1,000 µs are lower-contact-workload states labelled *riding* at the primary threshold.
+- Why one run (run 3) spent 26 % of its steps in the high-box-workload state (inferred: motorcycle down), and whether D3 should treat the crashed state as a first-class benchmark scenario, is an owner decision.
 - Only manual steering was recorded: the PID/steering-angle mode (motor on, an extra motor row active) is not represented, although §6.1's skip list would change its row set.
 - No Godot test suite was run for D2 (nothing in `Simulation/` or `Tests/` changed). Godot was used only to run the project's JSONL validator and the throwaway micro-benchmark.
 
@@ -283,4 +293,4 @@ Dependencies: Python 3 and `numpy`. Inputs: a directory containing the three rec
 python3 Tools/d2_profile_analysis.py <recordings_dir>   # metadata checks, per-run and combined distributions, workload fields, spike attribution, nesting checks, frame/FPS
 python3 Tools/d2_profile_strata.py   <recordings_dir>   # bimodality, threshold sensitivity, independent classifier, per-run strata, phase/class/tyre medians by population, per-row-visit costs
 ```
-Both exit 0. To re-run the project validator on a recording: `godot --headless --path . --script res://Tools/validate_steering_jsonl.gd -- <recording.jsonl>`. Do not commit the recordings or raw outputs.
+Both exit 0. Rank/Spearman unit tests (no recordings needed): `python3 Tools/test_d2_profile_analysis.py`. To re-run the project validator on a recording: `godot --headless --path . --script res://Tools/validate_steering_jsonl.gd -- <recording.jsonl>`. Do not commit the recordings or raw outputs.

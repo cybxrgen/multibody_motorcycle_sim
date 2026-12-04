@@ -2,7 +2,7 @@
 """M2.5.4 Stage D2: riding vs fallen stratification of the interactive recordings.
 Usage: python3 Tools/d2_profile_strata.py <directory containing the recording *.jsonl files>
 Read-only: opens the recordings for reading, prints to stdout, writes nothing. Dependencies: Python 3, numpy.
-Primary classifier: box_contact.physical_us > THRESH_US (default 1000). Independent cross-check: |roll_angle| > 0.8 rad or chassis y < 0.40 m.
+Primary classifier (timing proxy for high box-contact workload, not a measured corner count or fallen state; output labels it "fallen"): box_contact.physical_us > THRESH_US (default 1000). Independent cross-check: |roll_angle| > 0.8 rad or chassis y < 0.40 m.
 """
 import json,glob,sys,functools
 import numpy as np
