@@ -1,0 +1,286 @@
+# M2.5.4 Stage D2 — Interactive Profile Analysis and Stage D3 Optimization Plan
+
+**Authoritative for:** the Stage D2 analysis of the owner's three interactive profiling recordings (distributions, riding / box-contact-active stratification, source-code trace of the dominant costs), the ranked Stage D3 candidates with their validation requirements, and how to reproduce the analysis.
+**Belongs elsewhere:** current roadmap and next action → `PHASE_PLAN.md`; the recording procedure, test methodology and the D1 instrumentation-overhead measurement → `TESTING.md`; verified project state → `PROJECT_STATE.md`; solver and tyre design → `ARCHITECTURE.md`, `PHYSICS_CONVENTIONS.md`.
+**Update when:** new recordings are analysed, or a D3 candidate is implemented, rejected or measured (record the outcome here; rejected approaches with reasons stay here so they are not retried blindly).
+**Status:** analysis and plan delivered for owner review. Stage D2 is **not** marked complete, and nothing here is an implemented optimization. Documented as a justified exception to the seven-file documentation rule in `AGENTS.md` (owner-approved): it holds measured analysis, not milestone status or test instructions.
+
+## 0. Summary (read this first)
+
+1. **The recordings mix two populations.** About 18 % of steps (1,774 of 9,629) have the chassis/fork/swingarm collision boxes in active ground contact, i.e. the motorcycle is **down**. Those steps cause **about 80 % of all over-budget steps** (781 of 983). The riding-only distribution is median **7,197 µs**, P95 **7,749 µs**, P99 **8,936 µs**, and only **2.6 %** of riding steps exceed the 8,333 µs budget. The combined P95/P99 (8,941 / 9,908 µs) therefore mostly describe crash segments, not normal operation. Use the riding-only figures for normal operating performance.
+2. **Box-contact physical timing is bimodal, not a tail** (§5): about 120 µs when no corner is active, 2.1–5.3 ms when corners are active. It is workload, not a defect and not an ordinary performance tail.
+3. **Even riding-only, the median step uses 86 % of the 120 Hz budget** (profiled). At a 60 Hz display, two steps per frame cost about 14.4 ms of a 16.7 ms frame, which is why interactive FPS (median 48) is below 60 while the simulation median is under budget.
+4. **Where the riding step goes** (median µs, profiled): solver physical 3,853, solver prepare 1,748, solver split 1,344; everything else about 250. Per-row-visit cost is about 1.2–1.7 µs for hinge/prismatic rows and about 1.6 µs per tyre normal row — interpreted GDScript row updates dominate, with no single anomalous class.
+5. **Four source-supported, bit-preserving candidates** are ranked in §7 (inactive hinge rows, static-ground side of tyre/box rows, duplicated box-corner geometry, fused tyre aggregate). All are **hypotheses**; the magnitudes below come from a throwaway sandbox micro-benchmark and are not savings claims.
+
+## 1. Recording identity and validation
+
+| Run | File | Session | Duration | Steps | Frames | SHA-256 |
+|---|---|---|---:|---:|---:|---|
+| 1 | `motorcycle_run_20261203T130957Z_b3f81541.jsonl` | `b3f81541` | 22.1 s | 2,630 | 1,105 | `46e86b2bdbf595212906a09180b2f3ce956067efbbae60b208b250f4388df637` |
+| 2 | `motorcycle_run_20261203T131045Z_14b87409.jsonl` | `14b87409` | 26.7 s | 3,193 | 1,117 | `ccd2634ed6b536923b012720f8a56b6a423ea2dceda07113cd4050d8249bf223` |
+| 3 | `motorcycle_run_20261203T131131Z_9301c159.jsonl` | `9301c159` | 32.2 s | 3,806 | 1,117 | `29fd84b2b8e26e08db0abf409f4c04e93410a0d1fda1af3a5a9e66b02acb7a99` |
+
+(The column is the SHA-256 of the file; the recordings themselves are owner-provided inputs and are not in the repository.)
+
+Independently verified from the raw records (`Tools/d2_profile_analysis.py`):
+- All three: JSONL schema 2, profiling schema 1, clock `Time.get_ticks_usec`, 1 µs resolution; build commit `f176d4b726fdf192b698434909b5d44dd4370b69` from `build_info.json`; release export (`debug_build: false`).
+- 9,629 step records = 9,629 profiled steps; step indices contiguous; every step `completed`, no fault, `in_frame`; recorder drops 0, write failures 0; `steps` in the `end` record equals the step count; manual steering mode on every step (no mode transitions, no PID events).
+- Workload constants: 39 constraints, 20 physical and 20 split iterations on every step; per-class constraints are constant (hinge 4/32 rows, prismatic 1/7, tyre patches 1 each, box contact 32/96). Variable: tyre active rows (front 0–42, rear 8–28), total rows 143–203.
+- `core_us` equals the sum of the nine phases exactly (max difference 0 µs); for each stage the class times sum exactly to the solver phase time.
+- The project validator (`Tools/validate_steering_jsonl.gd`, Godot 4.7.2 stable official, headless) was re-run by the D2 agent on each file and printed `RESULT: PASS`, errors 0, warnings 0 for all three (the validator's own exit status was not captured by the wrapper used; the owner's earlier PASS is consistent).
+- Percentiles use linear interpolation (`numpy.percentile`); nearest-rank differs by ≤ 2 µs on the combined total, so the assignment's figures are reproduced.
+
+## 2. Hardware, build and simulation configuration
+
+Windows 10 (10.0.19045) x86_64; AMD Ryzen 5 2600 (12 threads); NVIDIA GeForce RTX 2060 SUPER; OpenGL 3 compatibility; 1920 × 1080; VSync enabled; Godot 4.7.2 stable official, release export; `MotorcyclePrototype.config_with_patches()`; 120 Hz fixed step (0.0083333 s), 20 + 20 solver iterations, Baumgarte 0.2, ≤ 10 steps per frame; tyre patch grid 9 lateral × 48 circumferential = 432 samples per wheel per step (`motorcycle_tire_patch_spec.gd`).
+These are **profiled, interactive** timings (timers and JSONL recorder active). They are not uninstrumented performance. The three interactive workloads are not identical.
+
+## 3. Timing distributions
+
+### 3.1 Simulation step, µs (`profile.total_us`; equals `duration_ms` × 1000)
+
+| Population | n | Median | P95 | P99 | Max | Over 8,333 µs |
+|---|---:|---:|---:|---:|---:|---:|
+| Run 1 all | 2,630 | 7,134 | 8,448 | 8,996 | 12,757 | — |
+| Run 2 all | 3,193 | 7,210 | 8,796 | 9,327 | 11,844 | — |
+| Run 3 all | 3,806 | 7,326 | 9,252 | 10,544 | 12,087 | — |
+| **Combined all** | 9,629 | 7,241 | 8,941 | 9,908 | 12,757 | 983 (10.2 %) |
+| **Combined riding** | 7,855 | **7,197** | **7,749** | **8,936** | — | 202 (2.6 %) |
+| Combined box-active | 1,774 | 8,206 | 9,885 | 10,803 | — | 781 (44.0 %) |
+
+Per run (primary classifier, §4):
+
+| Run | Riding n | Riding median / P95 / P99 | Riding over budget | Box-active n (share) | Box-active median / P95 / P99 | Share of run's over-budget steps that are box-active |
+|---|---:|---|---:|---:|---|---:|
+| 1 | 2,275 | 7,105 / 7,556 / 7,942 | 0.5 % (11) | 355 (13.5 %) | 8,318 / 9,056 / 10,181 | 93.7 % |
+| 2 | 2,764 | 7,172 / 8,113 / 9,131 | 4.7 % (129) | 429 (13.4 %) | 8,059 / 9,151 / 10,389 | 53.6 % |
+| 3 | 2,816 | 7,290 / 7,766 / 8,892 | 2.2 % (62) | 990 (26.0 %) | 8,166 / 10,443 / 10,934 | 88.3 % |
+
+Run 3 has the largest box-active share and the largest combined tail; run 2 has the largest *riding* tail (see §5.3).
+
+### 3.2 Phases, µs per step, median / P95
+
+| Phase | Riding | Box-active | Combined all |
+|---|---:|---:|---:|
+| Solver prepare | 1,748 / 1,945 | 1,564 / 1,775 | 1,734 / 1,916 |
+| Solver physical | 3,853 / 4,214 | 5,102 / 6,425 | 3,879 / 5,590 |
+| Solver split | 1,344 / 1,421 | 1,330 / 1,426 | 1,343 / 1,423 |
+| Integrate velocities | 88 / 98 | 87 / 95 | 87 / 98 |
+| Post-solve | 64 / 73 | 62 / 71 | 63 / 72 |
+| Forces | 33 / 44 | 27 / 40 | 31 / 44 |
+
+Per-run phase medians are within about 3 % of each other (solver physical 3,813 / 3,866 / 3,930 µs; prepare 1,726 / 1,723 / 1,747; split 1,328 / 1,330 / 1,364). Phase medians must not be summed to an exact median total: medians of parts do not add to the median of the sum. Combined phase medians match the assignment table.
+
+### 3.3 Constraint classes, µs per step, median (combined all; riding in brackets where it differs by > 3 %)
+
+| Class | Prepare | Physical | Split |
+|---|---:|---:|---:|
+| Hinge (4 constraints, 32 rows) | 153 | 1,070 | 771 |
+| Prismatic (1, 7 rows) | 35 | 241 | 195 |
+| Front tyre patch | 544 (riding 553) | 1,319 (riding 1,343) | 148 (riding 151) |
+| Rear tyre patch | 448 (riding 452) | 1,076 | 115 |
+| Box contact (32, 96 rows) | 552 (riding 548) | 121 (riding 120) | 114 |
+
+Hinge, prismatic and rear-tyre medians agree between runs within about 3 % (hinge physical 1,056 / 1,064 / 1,084 µs): stable costs. Box-active steps differ only in box contact (physical 2,155, prepare 640, split 182 µs median) and in the front tyre (§3.4). Class times add up exactly to the solver phase times; there is no hidden remainder.
+
+### 3.4 Tyre sub-phases, µs per step, median (combined all; riding in brackets)
+
+| Sub-phase | Front | Rear |
+|---|---:|---:|
+| Sampling | 245 (247) | 230 |
+| Row building | 192 (199) | 137 (141) |
+| Row preparation | 76 (78) | 58 |
+| Tyre preparation | 19 | 16 |
+| Normal rows | 898 (918) | 687 (689) |
+| Aggregate | 150 (152) | 119 |
+| Tangential | 225 | 221 |
+| Active rows (median) | 28 | 21 |
+
+**Nesting (verified from `step_profiler.gd` and `tire_patch_normal_support.gd`).** These are nested breakdowns of the class stages, never extra costs:
+- *Prepare stage* of a tyre class = tyre frame capture and tyre warm start (`tire_prepare`) + sampling + row building + row preparation. Their medians sum to 98.3 % (front) / 98.4 % (rear) of the class prepare median; the remainder is class-run bookkeeping.
+- *Physical stage* of a tyre class = `normal_rows` (`super.solve_iteration()`, the `VelocityJacobianRow` loop) + `aggregate` (`_update_aggregate()` inside `_solve_tire_iteration()`, subtracted out of the tangential timer) + `tangential` (the rest of `_solve_tire_iteration()`: both `_apply_tangential_wrench` calls and rolling resistance). Their medians sum to 96.6 % (front) / 95.7 % (rear) of the class physical median.
+- *Split stage* has no sub-timers; it is `super.solve_split_iteration()` over rows whose split channel is enabled (bottomed samples only).
+Do not add any tyre sub-phase to class or phase totals.
+
+Front active rows are 0 on 2.8 % of riding steps (front wheel unloaded) and on 43.5 % of box-active steps; this is why front tyre costs drop in the box-active population.
+
+### 3.5 Simulation step versus frame and FPS (all runs, 3,339 frames)
+
+Frame time median 20.8 ms, P95 48.1 ms, P99 91.9 ms, max 122 ms; FPS median 48 (51.6 % of frames below 50 FPS, 6.3 % below 30 FPS). Steps per frame: 2 in 1,673 frames, 3 in 1,295, 4–9 in 266, **10 (the cap) in 105 frames (3.1 %)**. Simulation time dropped by the cap: 0.108 s, 0.092 s, 0.442 s per run. `script_ms` median 19.4 ms. With VSync at 60 Hz a frame needs two 120 Hz steps; at 7.2 ms each that is about 14.4 ms of the 16.7 ms frame, leaving little for script, rendering and the recorder. Frame time is **not** the step time and no FPS conclusion is drawn from step timing alone.
+
+## 4. Riding versus box-contact-active populations (prominent finding)
+
+**Classification.** A step is *box-active* when `profile.classes.box_contact.physical_us` > 1,000 µs; otherwise *riding*. This is a timing-based label for a workload state: it means one or more of the 32 box-ground corner contacts are active (§5.1), which in these recordings coincides with the motorcycle being down. To avoid circularity it was cross-checked with a non-timing classifier.
+
+**Independent cross-check** (`|roll_angle|` > 0.8 rad or chassis y < 0.40 m): the primary class is a strict subset (no box-active step has roll ≤ 0.8 and y ≥ 0.40); 94.9–96.2 % overall agreement. The disagreeing 368–490 steps are steps with a large attitude but no corner contact (falling or leaning, not yet touching). Box-active steps have |roll| median 1.19 rad (min 1.06); riding steps |roll| median 0.12 rad. Riding-population chassis height is about 0.52 m versus about 0.26 m box-active.
+
+**Threshold sensitivity** (`Tools/d2_profile_strata.py`, section 2):
+
+| Threshold µs | Box-active steps (share) | Riding median / P95 / P99 | Riding over budget | Box-active over budget | Over-budget steps that are box-active |
+|---:|---:|---|---:|---:|---:|
+| 200 | 2,134 (22.2 %) | 7,201 / 7,704 / 8,932 | 2.5 % | 37.2 % | 80.8 % |
+| 300 | 2,113 (21.9 %) | 7,201 / 7,711 / 8,946 | 2.5 % | 37.5 % | 80.6 % |
+| 500 | 2,102 (21.8 %) | 7,202 / 7,714 / 8,946 | 2.5 % | 37.7 % | 80.6 % |
+| **1,000** | **1,774 (18.4 %)** | **7,197 / 7,749 / 8,936** | **2.6 %** | **44.0 %** | **79.5 %** |
+| 1,500 | 1,519 (15.8 %) | 7,191 / 7,753 / 8,929 | 2.5 % | 51.2 % | 79.1 % |
+| 2,000 | 1,378 (14.3 %) | 7,195 / 7,846 / 8,929 | 2.5 % | 56.2 % | 78.7 % |
+| 3,000 | 208 (2.2 %) | 7,233 / 8,785 / 9,282 | 8.2 % | 100 % | 21.2 % |
+
+The conclusion is **insensitive to the threshold from 200 to 2,000 µs** (riding median varies by ≤ 11 µs, riding P95 by ≤ 142 µs, box-active share of over-budget steps 78.7–80.8 %). At 3,000 µs the split no longer separates the populations (it only isolates the most-contact steps), so values ≥ 3,000 µs are not a valid classifier. The 327 steps between 500 and 1,000 µs are low-contact states (few corners active) and sit in the valley between the two modes; only 11 steps lie between 300 and 500 µs.
+
+**Interpretation.** Normal operating performance should be judged on the riding-only distribution; the combined distribution is kept for completeness. The box-active population is real simulation workload (a crashed motorcycle sliding on its boxes is still simulated, and a user can crash it), so it must not be discarded — but it is a different workload from riding, mostly caused by one class (§5.1), and should be benchmarked separately in D3.
+
+## 5. Outliers, tail and workload variation
+
+### 5.1 Why box-contact physical timing is bimodal
+Source trace (`Simulation/Motorcycle/box_ground_contact.gd`): `prepare()` calls `refresh()`; the corner is *active* iff `gap <= activation_distance (0.05 m) + approach * dt`. An inactive corner sets `contact_active = false`, zeroes its rows' effective mass and returns; its `solve_iteration()` / `solve_split_iteration()` / `finish()` then return immediately (a function call and a flag test). An active corner runs `ContactConstraint.prepare()` and, in every one of the 20 physical iterations, the normal row plus the coupled friction block. The constraint set is fixed (32 constraints, 96 rows every step), so *which corners are active* is the only workload variable.
+Measured: physical median 120 µs ≈ 0.19 µs per corner-visit (all inactive); active population median 2,155 µs (P99 about 3.7 ms, max 5.3 ms). The distribution has a 20× gap (steps below 300 µs: 7,516; between 300 and 1,000 µs: 338; above: 1,775), the high mode occurs only late in each run (first box-active step at about 18.9 s, 22.0 s and 23.2 s of simulated time; step indices 2,252 / 2,541 / 2,767), while box-active steps have `box_contact.prepare` 640 vs 548 µs and `split` 182 vs 113 µs. In the high mode other fixed-workload classes (hinge, prismatic) are unchanged (hinge physical 1,074 vs 1,069 µs), which excludes a global slowdown, and the instrumentation chain is the same on both modes. **Conclusion: workload state change (corners becoming active), not a code-path defect and not instrumentation behavior.** No defect is inferred from the distribution. It is a mode switch, so P95/P99 of the combined data are not a meaningful "tail" for this class.
+
+### 5.2 Box-active workload changes more than box contact
+Front tyre active rows fall from median 28 to 8 and front tyre physical from 1,343 to 622 µs; in the box-active population solver physical median rises to 5,102 µs only because box contact (+2.0 ms) outweighs the front tyre saving (−0.7 ms). Throttle is 0 and speed lower in box-active steps. These are correlations (hypotheses about state), not causes.
+
+### 5.3 Riding-only tail
+Riding-only over-budget steps are 11 / 129 / 62 (runs 1 / 2 / 3). In runs 2 and 3 the over-budget riding steps show an elevation in **every** class (+10 % to +28 %), about +27 % in the fixed-workload ones (hinge physical 1,359 vs 1,062 µs and prismatic 307 vs 240 µs in run 2; row counts are constant), and +22–24 % in the step total. Uniform inflation of constant-workload classes is the signature of system-wide timing disturbance (scheduler, frequency, background load) rather than a workload change; this is an observation, not proof, and the recordings cannot separate OS jitter from, e.g., GC or driver stalls. Run 1's riding tail is nearly absent (0.5 %). Riding step cost correlates weakly with state (Spearman with |roll| +0.32, throttle −0.25, sim_time +0.28 over all steps) but these partly reflect box-active steps being late in each run; no correlation is treated as causal.
+
+### 5.4 Other workload notes
+Steering motor enabled on 23.4 % of steps; hinge physical median is 1,075 µs motor-on versus 1,068 µs motor-off, consistent with inactive motor rows costing the same as active ones (§6.1). Hinge, prismatic and rear tyre costs have narrow distributions (P95/median 1.06–1.13); the front tyre and its aggregate vary with active rows (28 median, up to 42).
+
+## 6. Source-code trace of the dominant costs
+
+The solver (`Simulation/Solver/constraint_solver.gd`) prepares each enabled constraint once per step in registration order, runs 20 physical iterations over the active list, clears split velocities, runs 20 split iterations, then calls `finish()`. When a profiler step is open it runs `_solve_profiled()`, which makes the same calls in the same order and reads the clock once per same-class group per iteration; a profiled step is bit-identical to an unprofiled one (D1).
+
+Frequency of work (per step unless stated): **per step** = prepare, `finish`; **per row** = Jacobian setup, effective mass, warm start; **per iteration** (×20 physical, ×20 split) = every row visit.
+
+### 6.1 B. Hinge physical and split (median 1,070 / 771 µs; 1.67 / 1.20 µs per row-visit)
+- `SimConstraint.solve_iteration()` loops `row.solve()` over all 8 rows of each hinge (3 anchor, 2 axis alignment, motor, lower limit, upper limit), 32 rows × 20 iterations. Every row visit executes the full `ConstraintRow.solve()` update (the row update is already written out inline in `solve()`).
+- `HingeJointConstraint._update_rows()` marks the motor row (when `motor_enabled and motor_max_torque > 0` is false) and both limit rows (when `limit_enabled` is false) inactive through `_deactivate()`, which only sets bounds `[0,0]` and `split_enabled = false`. The rows keep a non-zero effective mass and stay in `rows`, so **each inactive row still performs the full physical row update 20 times per step**. The update is arithmetically a no-op: `delta = -em·(cdot + 0 + 0)`, `new_total = clampf(0 + delta, 0, 0) = 0`, `delta = 0 − 0 = 0`, `accumulated_impulse = 0`, and the velocity updates add zero vectors.
+- In the production configuration only the steering hinge enables limits; swingarm and both wheel hinges have no motor and no limits, and the steering motor is off 76.6 % of steps. In the sandbox state (§6.6) 9 of the 32 hinge rows had bounds `[0,0]`.
+- Split rows of inactive hinge rows return at `if not split_enabled` (a call, no arithmetic).
+- Fact vs hypothesis: *Observed:* inactive rows are visited every iteration; the arithmetic they perform is zero. *Hypothesis:* skipping them saves a measurable fraction of the hinge physical stage (sandbox indicator §6.6: ≈ 29 % of one hinge physical iteration). The remaining cost (≈ 1.67 µs per active row visit) looks intrinsic to the current scalar row update; it is not reducible by removing split solving or iterations (excluded by the assignment).
+- Row-lifecycle facts for a safe skip: `prepare()` zeroes the split impulse and `warm_start()` clamps the carried impulse to `[0,0]` (so nothing is warm started or applied); an inactive row's accumulated impulse is therefore exactly 0 at every iteration and re-enabling a feature starts from 0 whether or not the row was visited. One non-bit-identical case exists: if a velocity were non-finite, `clampf(NaN,0,0)` returns NaN and writes NaN into the inactive row's accumulated impulse, which a skip would leave at 0; this only differs on a numerical-fault path, in which the step is aborted and all warm-start state is reset (`reset_warm_start()`), but it must be tested explicitly. Signed zeros: a skipped row would not add `±0` to velocities, which can differ from the original only in the sign of an exactly-zero component (equal under `==`; unequal under `var_to_bytes`) — the equivalence oracle must state which comparison it uses.
+
+### 6.2 A. Tyre-patch normal rows (front 898, rear 687 µs median; ≈ 1.6 µs per row per iteration; tyre physical stage 1,319 / 1,076 µs)
+- Call chain: `TirePatchNormalSupport.solve_iteration()` → `SimConstraint.solve_iteration()` → `VelocityJacobianRow.solve()` for each active row (`rows` is rebuilt by `_update_rows()` each step), then `_solve_tire_iteration()`.
+- `normal_rows_us ≈ 32.6·rows + 2 µs` (front) / `32.0·rows + 20 µs` (rear) over riding steps, i.e. cost is proportional to active rows (28 front, 21 rear) × 20 iterations; the fixed part is small.
+- Each `VelocityJacobianRow.solve()` uses both bodies. Body A is the **ground body**, built in `motorcycle_builder.gd` as `SimRigidBody.new(SimMassProperties.new(0.0), …)`: `inverse_mass == 0.0` (`is_static()`), inverse local inertia a zero `Basis`, so `inverse_inertia_world` is exactly the zero basis. Verified at runtime: ground inverse mass 0.0, zero world inverse inertia, linear and angular velocity exactly (0,0,0), unchanged because `SimWorld` does not integrate static bodies and every update adds exactly zero.
+- Therefore on the A side, per row visit and iteration, these calculations are redundant: two dot products in `cdot` (`linear_a·ground.v`, `velocity_angular_a·ground.ω`, both exactly 0), and two velocity updates (`ba.linear_velocity += linear_a·(0·delta)`, `ba.angular_velocity += zero_basis·(angular_a·delta)`), including one `Basis × Vector3` product. Adding exact zeros to a float32 `Vector3` or to the running `cdot` sum leaves every value unchanged in value (the sum order `((A1+A2)+B1)+B2` with `A1=A2=0` reproduces `B1+B2`), differing at most in the sign of zero.
+- Not redundant: the B-side terms, the clamp/bound logic, `velocity_angular_b` vs wrench `angular_b` separation, the aggregate and tangential response.
+- The same structure exists for box-contact rows (ground is body A of each `BoxGroundContact`), but only for active corners (`ContactConstraint` rows are plain `ConstraintRow`).
+- Validity of the assumption must be guarded at run time, not assumed: a row may only use the one-sided path if its body A has `inverse_mass == 0`, a zero `inverse_inertia_world`, and exactly-zero velocities when prepared.
+- Fact vs hypothesis: *Observed:* the A-side terms are provably zero for the production ground. *Hypothesis:* removing them reduces normal-row time. Sandbox indicator (§6.6): an inline typed approximation of the row update runs about 35 % faster without the A-side terms; the real method-call form is cheaper than that inline copy, so the real saving is uncertain (plausibly a smaller fraction).
+
+### 6.3 A (cont.). Aggregate and tangential response (aggregate 150 / 119 µs; tangential 225 / 221 µs)
+- `_solve_tire_iteration()` runs **once per physical iteration per wheel** after the normal rows: `_update_aggregate()` re-sums `Σλ_i` and `Σλ_i·p_i` over **all** rows from `rows[k].accumulated_impulse` and the untyped `Array` `_active_position[k]`, then the tangential response (two `_apply_tangential_wrench` calls with their finiteness checks, a 2×2 response, `TireModel.implicit_tangential_impulse`, rolling resistance).
+- Aggregate cost: 150 µs front / 119 µs rear per step = 11.3 % / 11.0 % of the tyre physical stage and 3.7 % of the median step combined (these include one profiler clock read per call; the clock read is about 0.06 µs in the sandbox, so < 1.5 µs per step per wheel). Row-count scaling: 20 iterations × 28 (front) / 21 (rear) rows.
+- Each row's `accumulated_impulse` is final for that iteration immediately after its own `solve()` because every row is visited once per iteration in index order; so the aggregate could be accumulated during the normal-row loop **in the same order and with the same operands** (a bit-identical fusion), rather than as a second pass. An *incrementally maintained* aggregate (adding deltas) would change the floating-point summation order and is not equivalent; it is rejected for D3 unless the owner accepts a tolerance-based equivalence.
+- The tangential response contains the physical safeguards (finite checks before touching the wheel, validate-then-apply). These must not be weakened. Removing the re-seat (`_apply_tangential_wrench(_tire_lx, _tire_ly, _agg_point)`) or merging the two wrench applications changes the numerics and is **not** a D3 candidate here.
+
+### 6.4 C. Solver preparation (1,734 µs median; riding 1,748)
+Tyre preparation is the largest block: front 544 µs, rear 448 µs, box contact 552 µs, hinge 153 µs, prismatic 35 µs.
+- Tyre: `sampling` (front 245 / rear 230 µs) evaluates all 432 samples per wheel (about 0.55 µs per sample); `TirePatchSampler.sample_compressed()` (the Stage B optimisation) already avoids a `Dictionary` for uncompressed samples, but still builds one 9-key `Dictionary` per **compressed** sample per step (front about 28, rear about 21) and `soft_coefficients()` builds another `Dictionary` per compressed sample inside `_update_rows()`. These allocations are inside the sampling and row-building timers; their share is **not** separable from the recordings (row building 192 / 137 µs; 49 samples per step in total). Row building also allocates `kept`, `new_rows` and five `_active_*` arrays each step and performs `Dictionary` lookups of `s["gap"]` etc. The tyre sample resolution must not change (432 per wheel).
+- No duplicated tyre preparation was found: `prepare()` calls `_capture_tire_frame()`, `_update_rows()`, one row-prepare loop and `_prepare_tire()` once each.
+- Box contact: `BoxGroundContact.prepare()` computes the corner geometry **twice per corner per step**: `refresh()` calls `current_geometry()` (a `Dictionary` with eight finiteness checks), and `prepare()` then calls `current_geometry()` again with the same pose for the activation test. `box.is_valid()` is also evaluated per corner. Inactive corners also run `reset_warm_start()` and a row loop. Measured in the recordings: 552 µs per step ≈ 17 µs per corner. Sandbox indicator (§6.6, inactive corners only): the second `current_geometry()` is ≈ 22–23 % of a corner's `prepare()`, which if it carried over would be ≈ 120 µs of 552 µs — a hypothesis for the owner's hardware.
+- Overlap with earlier stages: tyre sampling/row building is the Stage B/C territory (`sample_compressed`, tangential Stage C); Stage D2 found residual allocation cost there, not a re-do of that work.
+- Hinge `_update_rows()` allocates a three-element `Array` (`axes`) per hinge per step; the hinge prepare total is 153 µs, so this is not a priority.
+
+### 6.5 E. Integrated tyre–solver boundary
+- Row construction: tyre rows are created/updated every step (`VelocityJacobianRow` objects reused through `_rows_by_index`, no per-step row allocation observed) and are traversed by three loops per step: `_update_rows`, the row-prepare/warm-start loop and, per iteration, the normal-row loop plus the aggregate loop. The aggregate is the only traversal that is purely repeated reading (§6.3).
+- Dispatch: the solver dispatches `solve_iteration()` per constraint; the tyre constraint wraps `super.solve_iteration()`; box contacts add a `contact_active` check per visit. No repeated lookup across constraint classes beyond that was found; `classify()` runs only in the profiled path.
+- Data conversion: no tyre-to-solver conversion layer was found; samples are converted once into rows (and `Dictionary` samples are consumed immediately). The conversion allocations of §6.4 are the only boundary cost supported by source inspection.
+
+### 6.6 Micro-benchmark indicators (throwaway, not committed)
+A throwaway Godot 4.7.2 headless script (editor binary, shared Linux sandbox VM, not the owner's machine, 7 repetitions each; relative shares only) timed the exact code paths above on the production prototype after 400 steps at throttle 0.4. It is not part of the repository and its absolute numbers are not comparable with the recordings. Observations: clock read 0.063 µs per call; 4 hinges, 32 rows, 9 rows with bounds `[0,0]` — inactive-row solves cost 8.4 µs of 29.3 µs per hinge physical iteration (29 %); rear patch 25 rows — normal rows 21.5 µs, `_update_aggregate` 3.3 µs per iteration (15 % of the normal-row loop); inline typed row update 30.9 µs with and 20.1 µs without the A-side terms; 24 inactive box corners — `prepare` 154 µs, one `current_geometry` 34–35 µs, `refresh` 47–56 µs. In that state the front wheel was unloaded and 8 box corners were active, so these indicators are for a state that may differ from the recorded riding state. They justify *looking*, not any claimed saving; D3 must re-measure with committed benchmarks.
+
+## 7. Ranked Stage D3 candidates
+
+Ranked by expected whole-step benefit, diagnosis confidence, implementation risk and validation cost. No percentage target is set: the figures below are the share of the measured stage each hypothesis touches, not predicted savings. Estimated upper bounds use the riding medians (profiled).
+
+| Rank | Candidate | Measured stage it touches (riding median µs) | Diagnosis confidence | Risk | Validation cost | Isolate? |
+|---:|---|---|---|---|---|---|
+| 1 | Skip inactive hinge rows in physical iterations | Hinge physical 1,069 | High (arithmetic proven zero; cost visible in source) | Low–medium | Medium | Yes |
+| 2 | One-sided (static-ground) row update for tyre normal rows, then box-contact rows | Tyre normal rows 918 + 689; box active rows only | High that terms are zero; low on size | Medium | Medium–high | Yes; tyre first |
+| 3 | Reuse the corner geometry in `BoxGroundContact.prepare()` | Box prepare 548 | High (duplicate call visible) | Low | Low | Yes |
+| 4 | Fuse the aggregate accumulation into the normal-row loop (same order, same operands) | Aggregate 152 + 119 | Medium–high | Medium | Medium | After 2 (both edit the same loop) |
+| 5 | Replace per-sample `Dictionary`s in the tyre sampler/row builder with packed or typed data | Tyre sampling + row build ≈ 800 (allocation share unmeasured) | Low–medium | Medium (sampler API used by reference tests) | High | Only after an allocation micro-benchmark |
+| 6 | Skip zero-linear-Jacobian terms for hinge axis/motor/limit rows | Active hinge rows | Low–medium | Medium–high | High | Only after 1 |
+
+### Candidate 1 — Inactive hinge rows
+- **Source:** `Simulation/Solver/hinge_joint_constraint.gd` (`_update_rows()`, `_deactivate()`), `Simulation/Solver/sim_constraint.gd` (`solve_iteration()`, `solve_split_iteration()`), `Simulation/Solver/constraint_row.gd` (`solve()`).
+- **Now:** 8 rows per hinge × 4 hinges × 20 iterations, all full-cost; up to 9–10 rows are exact no-ops (steering motor 76.6 % of steps off; swingarm and both wheel hinges: motor and both limit rows).
+- **Suspected avoidable cost:** the no-op rows' share of the 1,070 µs hinge physical stage (sandbox indicator 29 % of the iteration cost, upper bound before the cost of a skip list).
+- **Concept:** let a hinge iterate only over rows that can change state in this step (a list rebuilt in `_update_rows()` from the same conditions that now call `_deactivate()`), keeping `rows`, row indices, prepare, warm start, `finish` and every public accessor unchanged. Split rows with `split_enabled == false` may be skipped by the same list. Do not change iteration counts, order of active rows, or constraint registration order.
+- **Why it reduces cost:** removes the full row update (two dots, four `Vector3` updates, two `Basis×Vector3`) for rows that provably add zero.
+- **Effects:** warm start and `accumulated_impulse` of inactive rows stay exactly 0; row order among active rows unchanged; results equal except sign of zero and the NaN fault path (§6.1).
+- **Tests:** frozen reference copy of the accepted hinge in `Tests/reference_*.gd` per `TESTING.md`; whole-trajectory comparison over fixed-seed scenarios for every combination of motor on/off and limit on/off, motor toggling mid-run (re-enable from zero), limit violation entering/leaving (split rows), and a non-finite-input fault case; compare all body poses and velocities, every row's `accumulated_impulse` and `split_accumulated_impulse`, constraint state and per-step digests; a defect-injection check showing the test fails when a row that should be active is skipped.
+- **Benchmark / criterion:** ≥ 3 (preferably 7) repetitions before and after on the same machine, hinge physical and split class timings plus whole step; success = hinge physical median decreases by more than the repetition spread with every equivalence test exact.
+- **Risks:** a stale skip list when `motor_enabled`/`limit_enabled`/`motor_max_torque` change between prepare and iteration (they are only read in `_update_rows()` today, which bounds this); interaction with the controller changing the motor between steps (covered by the toggling test).
+
+### Candidate 2 — Static-ground side of tyre normal rows (then box-contact rows)
+- **Source:** `Simulation/Solver/velocity_jacobian_row.gd` (`solve()`), `Simulation/Motorcycle/tire_patch_normal_support.gd` (`_update_rows()`, `solve_iteration()`), later `Simulation/Solver/contact_constraint.gd` / `constraint_row.gd`.
+- **Now:** per row visit the A-side dots and updates run although exactly zero (§6.2); 28 + 21 rows × 20 iterations per step.
+- **Concept:** a row records at prepare time that its body A is a verified static body (zero inverse mass, zero world inverse inertia, zero velocities) and then uses an update that omits A; otherwise the current update runs. The B-side expressions keep the same operand order. Split path: only bottomed samples; evaluate separately and only if measured to matter (split per-row cost is 0.27 µs, small).
+- **Effects:** values equal except sign of zero; no change to warm start, row order, tolerances or the `velocity_angular`/wrench separation.
+- **Tests:** frozen `reference_velocity_jacobian_row.gd`/`reference_constraint_row.gd` compared by `var_to_bytes` over fixed-seed rows including static, non-static and non-zero-velocity ground (the guard must send the last two to the general path), bottomed and unbottomed samples, overflow inputs; whole-trajectory equivalence of the patch tests (`test_tire_patch_normal_support`, `test_tire_patch_force_integration`, `test_tire_regression`); a defect injection that applies the one-sided path to a moving body A must fail.
+- **Benchmark / criterion:** tyre `normal_rows_us` (front and rear) and tyre physical stage, ≥ 3 repetitions, same row counts (compare per row-iteration cost since active rows vary); success = decrease beyond spread with exact equivalence.
+- **Risks:** the guard must be re-evaluated whenever body A could change (it is built once, but tests construct other bodies); the real saving may be well below the inline indicator.
+
+### Candidate 3 — Corner geometry reuse in box contacts
+- **Source:** `Simulation/Motorcycle/box_ground_contact.gd` (`refresh()`, `prepare()`, `current_geometry()`).
+- **Now:** two `current_geometry()` calls per corner per step with identical inputs; 32 corners.
+- **Concept:** `prepare()` uses the geometry already computed during `refresh()` (same values, same order of operations); keep `refresh()`'s public behavior, `refresh_count`, `geometry_valid` and anchor re-seating unchanged. Culling `refresh()` for far corners is **rejected** here: it changes anchor/normal state visible to queries, tests and the debug view.
+- **Tests:** `test_box_ground_contact` plus a trajectory comparison of anchors, normals, `contact_active`, rows and warm-start state against a frozen copy for corners crossing the activation boundary, invalid geometry (non-finite pose), approach-velocity activation, and a defect injection that reuses stale geometry.
+- **Benchmark / criterion:** `box_contact.prepare_us` (riding, all-inactive corners) before/after; success = decrease beyond spread (an indicator of ≈ 20 % of the stage, to be confirmed on the owner's hardware).
+- **Risks:** low; no solver-order effect.
+
+### Candidate 4 — Fused aggregate accumulation
+- **Source:** `Simulation/Motorcycle/tire_patch_normal_support.gd` (`_update_aggregate()`, `solve_iteration()`, `_solve_tire_iteration()`).
+- **Now:** a second pass over all rows per iteration reading `rows[k].accumulated_impulse` and an untyped `_active_position[k]`.
+- **Concept:** accumulate `total`, `sx`, `sy`, `sz` in the normal-row loop immediately after each row's solve, in index order, so that the result is bit-identical to the re-sum; `_agg_valid`/`_agg_point`/failure handling unchanged; no state is carried across iterations or steps, so contact transitions (`_clear_state()`, row dropping) cannot leave a stale aggregate. Incrementally maintained aggregates are rejected (§6.3). Typed position storage is a possible smaller variant.
+- **Tests:** aggregate and every tangential/rolling output bit-compared against the frozen implementation per iteration over fixed-seed patches (0, 1, many rows, bottomed rows, zero aggregate, non-finite aggregate, tyre disabled, axes invalid).
+- **Benchmark / criterion:** `aggregate_us` and the tyre physical stage; success = the aggregate stage falls by more than spread. Depends on rank 2 (same loop) — implement after it, validate separately.
+
+### Candidates 5 and 6 (conditional)
+5: replace the per-compressed-sample `Dictionary`s (sampler and `soft_coefficients`) with packed/typed storage while keeping the 432-sample grid and arithmetic; requires first an allocation micro-benchmark because the share is unmeasured, and a coordinated change of `TirePatchSampler` consumers and the reference sampler tests. 6: skip zero linear-Jacobian terms for hinge rows whose linear parts are `Vector3.ZERO`; evaluate only after candidate 1 shows how the hinge loop changes.
+
+### Explicitly not recommended for D3 (with reasons)
+- Reducing solver iterations or removing split solving (excluded by the assignment).
+- Incremental aggregate (changes summation order and numerics).
+- Merging or removing the tangential re-seat/apply calls or the finiteness checks (changes numerics or physical safeguards).
+- Culling box-corner `refresh()` for distant corners (changes observable state).
+- Any broad solver rewrite or language port.
+- Treating the combined P95/P99 as a target: it is dominated by the box-active workload (§4).
+
+## 8. Risks and required physical-equivalence tests (all candidates)
+- Keep arithmetic and its order, so equivalence is **exact**, following `TESTING.md` (frozen `reference_*.gd` copies in `Tests/`, `var_to_bytes` comparison, fixed seeds, defect injection). State per test whether signed zero is compared (`==` versus bytes).
+- Compare relevant body poses and velocities, constraint accumulated and split impulses, warm-start data (including the tyre's carried tangential impulse and the box contacts' friction impulse), row counts and order, and per-step digests over whole trajectories for riding, wheelie/unloaded-front, and box-active scenarios, not just chassis position.
+- Cover fault and abort paths (non-finite input, `reset_warm_start()` after an aborted step) for every candidate that changes which rows are visited.
+- Preserve: 432 tyre samples per wheel, 20 + 20 iterations, constraint registration order, 120 Hz, tolerances and safeguards.
+- Keep each candidate in its own change so a regression is attributable; ranks 2 and 4 touch the same loop and must be sequenced.
+
+## 9. Reproducible benchmark plan for D3
+1. **Headless simulation benchmark** (separate from interactive FPS): `Tools/profile_overhead_benchmark.gd` pattern (`godot --headless --path . --script res://Tools/profile_overhead_benchmark.gd -- --steps=2000 --warmup=300 --reps=7`), extended in D3 with per-phase and per-constraint-class timings and with three scenarios — riding, front-unloaded, box-active — because the populations differ (§4). Record the build (debug versus release template), machine and Godot version.
+2. **Repetitions:** ≥ 3 (use 7) before and after each candidate, rotated order, same machine; report median, min, max and spread of each stage, not a single best.
+3. **Per-phase and per-class timing** for every run, compared per row-iteration where active rows vary.
+4. **Interactive confirmation:** repeat the owner's interactive recording procedure (`TESTING.md`) after each accepted batch; riding-only and box-active results reported separately; frame time and FPS reported separately from step time.
+5. **Profiler overhead:** the supplied recordings were captured with profiling on and do not establish uninstrumented cost. The D1 overhead figures (`TESTING.md`) came from a different machine and are **not** applied to the owner's machine here. Measure the overhead on the owner's hardware (the existing overhead benchmark, configurations off / timers / recorded / recnoprof) before quoting uninstrumented gains.
+6. Acceptance remains the M2.5.4 criterion: lower simulation-step cost with the accepted M2.5.3 behavior preserved; no arbitrary percentage target is set before the first candidate is measured.
+
+## 10. Limitations and unresolved questions
+- Timings are profiled interactive release-build measurements on one machine; workloads differ between runs; no uninstrumented step cost or profiler overhead on the owner's hardware is known.
+- Attribution inside the tyre sampling and row-building timers (allocation versus arithmetic) and inside the hinge and tyre iteration loops (per-statement cost) is not available from the recordings; §6.6 micro-benchmark numbers are sandbox indicators from a throwaway script, not reproducible from the repository, and not savings estimates.
+- The riding-only tail in runs 2 and 3 looks like system-wide jitter (§5.3) but this cannot be proven from the data; whether the roughly 27 % inflation of fixed-workload classes has an OS or GC cause is unresolved.
+- The classification is timing-based (with a non-timing cross-check); steps between 500 and 1,000 µs are low-contact states and are labelled riding at the default threshold.
+- Why one run (run 3) spent 26 % of its steps with the motorcycle down, and whether D3 should treat the crashed state as a first-class benchmark scenario, is an owner decision.
+- Only manual steering was recorded: the PID/steering-angle mode (motor on, an extra motor row active) is not represented, although §6.1's skip list would change its row set.
+- No Godot test suite was run for D2 (nothing in `Simulation/` or `Tests/` changed). Godot was used only to run the project's JSONL validator and the throwaway micro-benchmark.
+
+## 11. Reproducing the analysis
+
+Dependencies: Python 3 and `numpy`. Inputs: a directory containing the three recording `*.jsonl` files (e.g. the owner's ZIP extracted); the scripts open them read-only and write nothing; output goes to stdout.
+
+```
+python3 Tools/d2_profile_analysis.py <recordings_dir>   # metadata checks, per-run and combined distributions, workload fields, spike attribution, nesting checks, frame/FPS
+python3 Tools/d2_profile_strata.py   <recordings_dir>   # bimodality, threshold sensitivity, independent classifier, per-run strata, phase/class/tyre medians by population, per-row-visit costs
+```
+Both exit 0. To re-run the project validator on a recording: `godot --headless --path . --script res://Tools/validate_steering_jsonl.gd -- <recording.jsonl>`. Do not commit the recordings or raw outputs.
