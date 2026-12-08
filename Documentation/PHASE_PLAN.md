@@ -12,8 +12,8 @@ Completed milestones, stages and sub-increments are recorded in Git, not in this
 suspension, tire model and drivetrain. M1 (generic joints, contacts, split-impulse stabilization) is complete and accepted; its history is in Git.
 
 **Current milestone: M2.5.4 — Runtime performance optimization (physics-preserving), in progress.**
-- **Active work: Stage D3 (measured optimization), in progress.** Stage D1 is accepted; Stage D2 (`PROFILE_ANALYSIS_D2.md`) is accepted and merged (PR #37). **D3-1 (skip inactive hinge rows) is implemented, equivalence-tested and benchmarked (agent-run headless and, as reported by the owner, on the owner's machine: whole-step gain about 5 %, trajectories identical, retained), delivered for owner review; not accepted.** D3-2 to D3-5 are not started. Each D3 candidate is a separate, benchmark- and equivalence-gated change.
-- **Immediate next action:** owner review of the D3-1 delivery and an owner-machine benchmark; the next candidate's session starts only after the owner reports the result and merges or rejects D3-1.
+- **Active work: Stage D3 (measured optimization), in progress.** Stage D1 is accepted; Stage D2 (`PROFILE_ANALYSIS_D2.md`) is accepted and merged (PR #37). **D3-1 (skip inactive hinge rows) is accepted and merged (PR #38).** **D3-2 (one-sided static-ground update of the tyre normal rows) is implemented, equivalence-tested and benchmarked by the agent (headless sandbox); the owner reports digest identical in 7/7 scenarios, A/B ratios 0.922-0.979 and interactive riding about -7.4 % of the profiled step on the owner's machine; delivered for owner review; not accepted.** D3-3 to D3-5 are not started. Each D3 candidate is a separate, benchmark- and equivalence-gated change.
+- **Immediate next action:** owner review and merge or rejection of D3-2; the next candidate's session starts only after that.
 - **Stage E — regression and acceptance:** pending. M2.5.4 as a whole stays in progress until the user accepts it.
 
 What exists and how it was verified: `PROJECT_STATE.md`.

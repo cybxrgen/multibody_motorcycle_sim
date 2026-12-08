@@ -90,3 +90,21 @@ func solve_split() -> void:
 	ba.split_angular_velocity += ba.inverse_inertia_world * (velocity_angular_a * delta)
 	bb.split_linear_velocity += linear_b * (bb.inverse_mass * delta)
 	bb.split_angular_velocity += bb.inverse_inertia_world * (velocity_angular_b * delta)
+
+
+## M2.5.4 Stage D3-2: solve() for a row whose body A is INERT (zero inverse mass, zero world inverse inertia, exactly zero linear and angular
+## velocity), so that every A-side term of solve() is an exact zero: the two A dot products of cdot are +-0 and the two A velocity updates add
+## +-0 (an inverse mass of 0 times delta, and a zero Basis times a vector). This method omits those terms and keeps every B-side expression, its
+## operands and its operand order, the bound clamp, the accumulated impulse update and the separation between velocity_angular_b (measured)
+## and angular_b (the wrench that is applied) exactly as in solve(). Values equal solve()'s except possibly the SIGN of an exact zero (a
+## sum ((+-0) + B1) + B2 equals B1 + B2 in value). It must NEVER be called for a body A that has not been verified inert: the caller owns the guard
+## (TirePatchNormalSupport._ground_is_inert(), evaluated in every prepare()). Not used by any other constraint.
+func solve_one_sided() -> void:
+	var bb: SimRigidBody = body_b
+	var cdot: float = linear_b.dot(bb.linear_velocity) + velocity_angular_b.dot(bb.angular_velocity)
+	var delta: float = -effective_mass * (cdot + bias + softness * accumulated_impulse)
+	var new_total: float = clampf(accumulated_impulse + delta, min_impulse, max_impulse)
+	delta = new_total - accumulated_impulse
+	accumulated_impulse = new_total
+	bb.linear_velocity += linear_b * (bb.inverse_mass * delta)
+	bb.angular_velocity += bb.inverse_inertia_world * (angular_b * delta)

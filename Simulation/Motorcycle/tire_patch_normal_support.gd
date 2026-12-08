@@ -727,9 +727,38 @@ func _update_rows(dt: float, config) -> void:
 	rows = new_rows
 
 
+## M2.5.4 Stage D3-2: true when body A (the ground) was verified INERT at the last prepare(): zero inverse mass, zero world inverse inertia and
+## linear and angular velocity that are exactly +0.0 in every component (each tested by value, so NaN or any non-zero value fails; a -0.0 component also
+## fails, because the general update would turn it into +0.0 and the one-sided update would not). Only then are the normal rows solved with
+## VelocityJacobianRow.solve_one_sided(), which omits the A-side terms that are exact zeros. The label "static" alone is NOT trusted: a static body
+## with a non-zero velocity, or any dynamic body, takes the general two-body update. False before the first prepare(). Evaluated in every prepare().
+var _ground_inert: bool = false
+
+
+func _ground_is_inert() -> bool:
+	var a: SimRigidBody = body_a
+	return a.inverse_mass == 0.0 and a.inverse_inertia_world == Basis(Vector3.ZERO, Vector3.ZERO, Vector3.ZERO) \
+		and _is_positive_zero(a.linear_velocity) and _is_positive_zero(a.angular_velocity)
+
+
+static func _is_positive_zero(v: Vector3) -> bool:
+	return v.x == 0.0 and v.y == 0.0 and v.z == 0.0 and 1.0 / v.x > 0.0 and 1.0 / v.y > 0.0 and 1.0 / v.z > 0.0
+
+
+## The normal rows of one physical iteration, in registration order: the one-sided update when the ground is verified inert, otherwise the
+## generic SimConstraint loop (every row's solve(), unchanged).
+func _solve_normal_rows() -> void:
+	if _ground_inert:
+		for row in rows:
+			row.solve_one_sided()
+	else:
+		super.solve_iteration()
+
+
 ## Stage C: the tyre's start-of-solve frame (axes, reference speed, spin) is read BEFORE the normal warm start, so the frozen values are those of
 ## the start of the solve exactly as in the one-point contact; the tangential warm start follows the warm-started normal rows.
 func prepare(dt: float, config) -> void:
+	_ground_inert = _ground_is_inert()
 	var p = profiler
 	if p != null and profile_wheel >= 0 and p.step_open:
 		# Profiled branch (M2.5.4 D1): the same four steps as below, with SimConstraint.prepare() written out so the clock can be read between its
@@ -771,7 +800,7 @@ func solve_iteration() -> void:
 			var base: int = profile_wheel * p.TIRE_FIELD_COUNT
 			p.tire_aggregate_scratch = 0
 			var t0: int = p.now()
-			super.solve_iteration()
+			_solve_normal_rows()
 			var t1: int = p.now()
 			_solve_tire_iteration()
 			var t2: int = p.now()
@@ -780,7 +809,7 @@ func solve_iteration() -> void:
 			p.tire_us[base + p.TF_AGGREGATE] += aggregate
 			p.tire_us[base + p.TF_TANGENTIAL] += (t2 - t1) - aggregate
 			return
-		super.solve_iteration()
+		_solve_normal_rows()
 		_solve_tire_iteration()
 
 
