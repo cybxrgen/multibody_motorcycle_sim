@@ -52,6 +52,7 @@ Suite exit code: 0 all passed, 1 failures, 3 no tests found. The report lists pa
   recovery from axial/lateral/off-center impulses, dynamic-dynamic joint, unilateral/clamped rows.
 - `test_momentum.gd`: equal/opposite impulses, constraint impulse symmetry, linear and angular momentum conservation; angular momentum about the origin is checked against the decomposition `sum C x lambda` (anchor impulses) + `sum m dx_split x v` (split pose correction), see the methodology notes above.
 - `test_constraint_membership.gd`: world-membership invariant for ball, hinge and bare `SimConstraint`: acceptance (dynamic-dynamic, static-dynamic), rejection (A absent, B absent, neither, null constraint/bodies, bodies of another world with colliding ids), `preflight()` with a body erased or nulled after registration (also for a disabled constraint), `step()`/`advance()` refusal with exact state preservation and recovery, `remove_body()` policy (constraints on either side removed, others kept in order, non-member removal is a no-op), unrelated chain identical to a reference world, no stale constraint in the solver (exact free fall). State is compared for exact equality because nothing is integrated.
+- `test_hinge_active_rows.gd` (+ frozen `reference_hinge_joint_constraint.gd`, M2.5.4 D3-1): the active-row hinge equals the frozen accepted hinge byte for byte (motor/limit combinations, toggling, violation with split impulses, fault path, defect injection, motorcycle with reference hinges).
 - `test_hinge_joint.gd`: A basic hinge (static/dynamic, arbitrary orientations, gravity, impulses, axis alignment, free axial rotation via τ/I_pivot, perpendicular rotation constrained, static body unchanged);
   B angle (zero convention, signs, ±π continuity, multi-revolution, second-order misalignment, world-orientation independence); C limits (block, inside, away, never pulls outward, dynamic pair,
   stable under gravity with holding impulse = gravity torque·dt, motor into/away from limits); D motor (acceleration, target under load, cap, cap scaling with dt, disabled, zero torque, signs,
@@ -213,6 +214,19 @@ Sub-phase sums are `<=` their class time (the remainder is the dispatch between 
 | recnoprof (probe + recorder, no profiling; the M2.5.4.5 recording) | 4816 | 4549 | 5109 | 11.6 % | 0.979 (within noise) |
 
 Reading: the phase timers cost roughly 5 % of a step and the full profiled recording roughly 6 %, i.e. the effect is of the same order as the run-to-run spread, so treat it as "about 5-6 %, not negligible, not measured more finely than that". A first version that tested the class on every call measured about +14 % and was reduced to one clock read per class run (the figures above are the reduced version). Owner-machine overhead is not measured; the owner's step durations include these ~5-6 % when profiling is on. With profiling off the step is unchanged apart from null checks (the `off` row is the baseline of the same binary).
+
+## Stage D3 validation (M2.5.4 Stage D3-1)
+Agent-run headless results are NOT owner-machine validation. Use a base tree (the commit before the change, e.g. `git clone . ../base && git -C ../base checkout e539099`, then `godot --headless --path ../base --import`) and the candidate tree, same Godot build.
+
+- Equivalence suite: the full suite command above (858 tests expected with D3-1), or only the new file by loading `res://Tests/test_hinge_active_rows.gd` through any runner that calls `reset_for_test()` and each `test_*` method.
+- Whole-trajectory digest (run the SAME script on both trees, diff the output; any difference is a failure):
+  `godot --headless --path <tree> --script res://Tools/d3_digest_harness.gd -- --scenario=<ride|wheelie|idle|pid|hardsteer|random|fault> [--steps=N]`
+  Prints a per-step MD5 chain every 200 steps and a FINAL line (the trailing `wall_ms` differs between runs; ignore it).
+- Step-time benchmark (fixed step only), one run = one scenario:
+  `godot --headless --path <tree> --script res://Tools/d3_benchmark.gd -- --scenario=<straight|steerwin|wheelie|box> --mode=<off|timers> [--steps=1400]`
+  Interleave base and candidate runs and alternate the order per repetition; use at least 3 repetitions (D3-1 used 6, plus 3 with timers). Report per-run values, median, min, max and the paired ratio, never only a combined mean. `--mode=timers` attaches the D1 `StepProfiler` (per-class hinge times are printed). Keep profiling-off and timers results separate.
+- The `box` scenario is a bike lying down; check `box_contact.physical_us` before calling it the D2 high-box workload.
+- Windows/PowerShell: run the same commands through `cmd /c "godot ... 2>&1"` and use the `_console` Godot executable so that the output is captured. Reference owner-machine result for D3-1 (Ryzen 5 2600, Windows 10, Godot 4.7.2): digest 7/7 identical, paired whole-step ratio 0.938-0.953 (`PROFILE_ANALYSIS_D2.md` section 12). Digest chain values depend on the Godot build; compare base with candidate, never with a recorded value.
 
 ## Key bindings (`Scenes/motorcycle_test.tscn`)
 | Key / input | Action | Since |

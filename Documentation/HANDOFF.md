@@ -1,38 +1,41 @@
 # Handoff
 
 **Authoritative for:** the last assignment's delivery-time snapshot — what the last agent was assigned, did, verified, left open, and what the next agent should do, **as observed at delivery**. It is replaced, not appended, by the next assignment.
-**Belongs elsewhere:** full project state and limitations → `PROJECT_STATE.md`; roadmap and milestone status → `PHASE_PLAN.md`. Do not duplicate them; reference them.
+**Belongs elsewhere:** full project state and limitations → `PROJECT_STATE.md`; roadmap and milestone status → `PHASE_PLAN.md`; the candidate's measured outcome → `PROFILE_ANALYSIS_D2.md` §12. Do not duplicate them; reference them.
 **Update when:** a new assignment is completed or interrupted. Replace this file; never append history (Git is the history).
 Labels: **VERIFIED** (confirmed by inspection/execution), **REPORTED** (stated by an earlier agent or the user, not re-confirmed), **UNVERIFIED** (not checked).
 
 ## 1. Assignment
-M2.5.4 Stage D2 — interactive profile analysis; PR #37 review follow-up: (1) Spearman correlation with average ranks for tied values (NumPy only) plus focused tests, regenerated correlations in the report; (2) this handoff; (3) the box-contact step classification described as a timing proxy (high box-contact workload), not a measured ground-contact state. Analysis scripts and documentation only: no simulation, solver, tyre, contact, controller or physics code changed.
+M2.5.4 Stage D3-1 — skip inactive hinge rows (`PROFILE_ANALYSIS_D2.md` §6.1, §7). Stage D3 is in progress; D3-1 is delivered for owner review and is **not accepted**. D3-2 to D3-5, Stage E and M2.5.4 as a whole are not done.
 
 ## 2. Git observation at delivery
-- VERIFIED: branch `m2/d2-profile-analysis`; the follow-up is ONE new local commit on top of `6452e5c0895f8a35633abfab46677fe1c9241e8e` (the earlier D2 commit, PR #37 head as cloned by this agent). The full hash of the follow-up commit is in the final delivery report (a file cannot contain its own commit hash). Nothing pushed, no PR created, no review submitted, nothing merged.
+Base `e539099cc59b099d09a14a15940907053131205f` (merge of PR #37 in `main`); branch `m2/d3-1-skip-inactive-hinge-rows`; one local commit (hash in the delivery manifest). Nothing pushed, no PR, no review, nothing merged.
 
-## 3. Deliverables
-- Report: `Documentation/PROFILE_ANALYSIS_D2.md` (§0 summary, §4 classification, §5.1–5.3, §10 limitations, §11 reproduction updated).
-- Analysis scripts: `Tools/d2_profile_analysis.py` (average-tie ranks; body behind `main()` so the rank functions are importable; printed output otherwise unchanged), `Tools/d2_profile_strata.py` (terminology only: the primary classifier is a timing-based workload classification; output labels, headings and column names use `high-box-workload` / `below-threshold` (columns `high_box_workload_n`, `high_box_workload_%`, `first_high_box_workload_step`) instead of `fallen` / `riding`; threshold, computations and numbers unchanged).
-- Tests: `Tools/test_d2_profile_analysis.py` (15 tests: no ties, repeated values, all-equal, binary, three-valued, ties on both sides, permutation invariance, hand-derived and brute-force reference values, regression guard against the old double-`argsort`).
-- `PHASE_PLAN.md`: "No D4 or later sub-stage is currently defined; D3 is the next stage" and the classification wording (no other roadmap change).
-- Inputs (owner-provided, NOT committed): `motorcycle_run_20261203T130957Z_b3f81541.jsonl`, `motorcycle_run_20261203T131045Z_14b87409.jsonl`, `motorcycle_run_20261203T131131Z_9301c159.jsonl`. VERIFIED: their SHA-256 match the values in report §1.
+## 3. Implemented (agent-run, VERIFIED)
+- Hinge visits only active rows (`hinge_joint_constraint.gd`); everything else in `Simulation/` unchanged.
+- Frozen reference hinge and `Tests/test_hinge_active_rows.gd` (15 tests, 1,072 checks), byte-exact, defect injection included.
+- Tools: `Tools/d3_digest_harness.gd`, `Tools/d3_benchmark.gd`. Procedures in `TESTING.md` (Stage D3 validation).
+- Docs updated: `PROFILE_ANALYSIS_D2.md` §12, `PHASE_PLAN.md`, `PROJECT_STATE.md`, `TESTING.md`, this file.
 
-## 4. Verification (all run by this agent, Linux sandbox, Python 3 + NumPy)
-- `python3 Tools/test_d2_profile_analysis.py` → exit 0, 15 passed, 0 failed.
-- `python3 Tools/d2_profile_analysis.py <recordings_dir>` → exit 0.
-- `python3 Tools/d2_profile_strata.py <recordings_dir>` → exit 0; output labels and headings deliberately changed (`fallen`/`riding` → `high-box-workload`/`below-threshold`), so the text is no longer byte-identical to the pre-correction version; every numeric value on all 87 output lines was compared against the pre-correction run and matches (1,774 high-box-workload steps of 9,629, 327 steps between 500 and 1,000 µs, threshold 1,000 µs), and the output contains no `fallen` or `riding`.
-- `python3 -m py_compile Tools/d2_profile_analysis.py Tools/d2_profile_strata.py Tools/test_d2_profile_analysis.py` → exit 0.
-- `git diff --check` → exit 0.
-- Old versus new analysis output was diffed: only Spearman lines changed. Report figures checked against the new output: |roll| +0.322, sim_time +0.284, throttle −0.241 (was −0.252), brake −0.006 (was −0.138), steering −0.018 (was −0.115) vs step total.
-- Not run: no Godot test suite (no simulation code changed); the JSONL validator was not re-run in this follow-up (REPORTED: PASS by the earlier D2 delivery and by the owner).
-- REPORTED: the interactive recordings were captured by the owner; this agent did not perform any interactive session.
+## 4. Agent-run automated tests (Godot 4.7.stable.official.5b4e0cb0f, Linux x86_64, headless, 1 vCPU sandbox)
+- Base `e539099`: 843 passed, 0 failed, 0 skipped, 22,938 checks (exit 0, ~240 s).
+- With D3-1: 858 passed, 0 failed, 0 skipped, 24,010 checks (exit 0, ~200 s).
+- Whole-trajectory digest, base vs candidate: identical in 7/7 scenarios (ride, wheelie, idle, pid, hardsteer, random, injected fault).
+- Documented deviations (not observed in a finite step): sign of exact-zero velocity components (0/24 byte differences measured); NaN in skipped rows before an aborted step.
 
-## 5. Key findings (details: `PROFILE_ANALYSIS_D2.md`)
-- About 18.4 % of steps are high box-contact-workload steps (`box_contact.physical_us` > 1,000 µs, a timing proxy; inferred mostly motorcycle down) and account for about 80 % of over-budget steps. Riding-labelled steps: median 7,197 µs, P95 7,749 µs, 2.6 % over the 8,333 µs budget. 327 lower-contact-workload steps (500–1,000 µs) are labelled riding.
-- With correct tie ranking, throttle keeps a weak negative association with step cost; brake and steering input show none.
-- Proposed D3 hypotheses (not implemented, not authorized): skip inactive hinge rows; static-ground one-sided row update for tyre (then box) rows; reuse box-corner geometry in `prepare()`; fuse tyre aggregate accumulation into the normal-row loop.
+## 5. Benchmarks
+Agent-run, headless, 1-vCPU sandbox (NOT owner-machine validation): 6 paired repetitions, interleaved, four synthetic scenarios: whole-step median ratio 0.935-0.960 (optimized faster in 5-6 of 6 pairs); hinge physical time about 30 % lower.
 
-## 6. Status and next action
-- D2 is **delivered for owner review; not accepted.** D3 implementation is **not** authorized by this assignment.
-- Owner: review PR #37 with this follow-up; decide on D2 acceptance and which D3 candidates, if any, to authorize.
+REPORTED by the owner (not run by the agent; raw output files supplied by the owner and analysed by the agent), AMD Ryzen 5 2600, Windows 10 Pro, Godot 4.7.2.stable.official.ed1daf0bf, headless, fixed-step time only: digest harness IDENTICAL, base versus candidate, in 7 of 7 scenarios; 6 paired repetitions: whole-step median ratio 0.946 (straight), 0.950 (steerwin), 0.953 (wheelie), 0.938 (box), optimized faster in 6 of 6 pairs in every scenario, identical trajectories (`final_z` equal in all 24 pairs); hinge physical time about 30 % lower. Tables: `PROFILE_ANALYSIS_D2.md` §12. Retained on that evidence.
+
+## 6. Measured but rejected / not attempted
+Rejected: none. Not attempted: D3-2, D3-3, D3-4, D3-5, Stage E.
+
+## 7. Limitations of the evidence
+- Scenarios are synthetic, not the D2 recording populations; the bike-down run did not reach the D2 proxy `box_contact.physical_us > 1000`; no real riding workload.
+- The sandbox spread is large (single runs 0.81-1.21 of base); the owner-machine spread is small (about 1-3 %), so the owner-machine gain of about 5 % is the better estimate.
+- Interactive (riding) validation and the D2 riding-population comparison have not been done; frame time and FPS were not measured.
+- The helper `run_one.gd` (single-file test runner) is not committed.
+
+## 8. Outstanding owner actions
+Optionally record an interactive riding session with the candidate, then review and merge or reject D3-1. (The benchmark and digest runs on the target machine have been reported by the owner.) The next candidate's session starts only after that.

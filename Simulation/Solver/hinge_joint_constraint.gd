@@ -40,6 +40,18 @@ extends "res://Simulation/Solver/sim_constraint.gd"
 ##                                      channel corrects the violation: split_bias = (beta/dt) C, split bounds [0, +INF).
 ##                   The physical bias is continuous at C = 0 (C/dt -> 0).
 ##
+## ---- Active-row iteration (M2.5.4 Stage D3-1, performance only) ----
+## `rows` always holds all 8 rows (identities, indices, prepare, warm start, finish and every accessor are unchanged). Which rows the
+## solver VISITS is decided once per step in _update_rows(), from the same conditions that call _deactivate() / clear split_enabled:
+##   physical visits  rows 0..4 always; the motor row only if motor_enabled and motor_max_torque > 0; both limit rows only if limit_enabled
+##   split visits     exactly the rows whose split_enabled is true after _update_rows()
+## A skipped physical row is one whose bounds are [0, 0]: its update is arithmetically a no-op (accumulated impulse stays exactly 0, zero
+## vectors are added to the velocities). A skipped split row would have returned immediately (split_enabled == false). Registration order of
+## the visited rows is preserved. The lists are rebuilt in every prepare(), so a change of motor_enabled, motor_max_torque, limit_enabled or of a
+## limit violation between two steps is picked up at the next prepare(), exactly where the bounds were set before. Only deviations from the
+## unoptimised hinge: (a) the sign of an exactly-zero velocity component can differ (a skipped row no longer adds +-0.0), (b) a non-finite
+## velocity no longer writes NaN into a skipped row's accumulated impulse. Both are documented in PROFILE_ANALYSIS_D2.md (6.1) and tested.
+##
 ## ---- Motor / limit cooperation ----
 ## Before the motor row is built its target speed is clamped into the rate interval the enabled limit rows admit:
 ##   rate >= -bias_lower  and  rate <= +bias_upper   (the PHYSICAL limit biases).
@@ -90,6 +102,11 @@ var motor_target_speed: float = 0.0
 ## N m, >= 0. 0 behaves as a disabled motor.
 var motor_max_torque: float = 0.0
 
+## Rows visited by solve_iteration() / solve_split_iteration() (subsets of `rows`, registration order; see "Active-row iteration").
+## Before the first prepare() every row is visited physically, as in the unoptimised hinge (the split list is empty: split_enabled is false).
+var _physical_rows: Array = []
+var _split_rows: Array = []
+
 var _angle: float = 0.0
 var _last_wrapped: float = 0.0
 var _r_a: Vector3 = Vector3.ZERO
@@ -107,6 +124,7 @@ func _init(p_body_a: SimRigidBody, p_body_b: SimRigidBody, p_local_anchor_a: Vec
 	local_reference_b = p_local_reference_b
 	for i in ROW_COUNT:
 		add_row()
+	_physical_rows = rows.duplicate()
 	var errors: PackedStringArray = validate()
 	if not errors.is_empty():
 		push_error("HingeJoint: invalid configuration: %s" % "; ".join(errors))
@@ -325,6 +343,32 @@ func _update_rows(dt: float, config) -> void:
 	else:
 		_deactivate(lower_row)
 		_deactivate(upper_row)
+
+	# Rows the solver visits this step (same conditions as above, registration order kept).
+	_physical_rows.clear()
+	_split_rows.clear()
+	for i in ROW_MOTOR:
+		_physical_rows.append(rows[i])
+	if motor_active:
+		_physical_rows.append(motor_row)
+	if limit_enabled:
+		_physical_rows.append(lower_row)
+		_physical_rows.append(upper_row)
+	for row in rows:
+		if row.split_enabled:
+			_split_rows.append(row)
+
+
+## One physical iteration over the rows selected by the last prepare() (see "Active-row iteration"); same row order as the base class.
+func solve_iteration() -> void:
+	for row in _physical_rows:
+		row.solve()
+
+
+## One split iteration over the rows whose split channel is enabled (the others would return at once); same order as the base class.
+func solve_split_iteration() -> void:
+	for row in _split_rows:
+		row.solve_split()
 
 
 ## Physical limit bias: speculative C/dt while the limit is not violated, 0 once it is (continuous at C = 0). The positional
