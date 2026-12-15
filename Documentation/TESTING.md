@@ -52,7 +52,7 @@ Suite exit code: 0 all passed, 1 failures, 3 no tests found. The report lists pa
   recovery from axial/lateral/off-center impulses, dynamic-dynamic joint, unilateral/clamped rows.
 - `test_momentum.gd`: equal/opposite impulses, constraint impulse symmetry, linear and angular momentum conservation; angular momentum about the origin is checked against the decomposition `sum C x lambda` (anchor impulses) + `sum m dx_split x v` (split pose correction), see the methodology notes above.
 - `test_constraint_membership.gd`: world-membership invariant for ball, hinge and bare `SimConstraint`: acceptance (dynamic-dynamic, static-dynamic), rejection (A absent, B absent, neither, null constraint/bodies, bodies of another world with colliding ids), `preflight()` with a body erased or nulled after registration (also for a disabled constraint), `step()`/`advance()` refusal with exact state preservation and recovery, `remove_body()` policy (constraints on either side removed, others kept in order, non-member removal is a no-op), unrelated chain identical to a reference world, no stale constraint in the solver (exact free fall). State is compared for exact equality because nothing is integrated.
-- `test_tire_one_sided_ground_row.gd` (+ frozen `reference_velocity_jacobian_row_d3.gd`, `reference_tire_patch_normal_support_d3.gd`, M2.5.4 D3-2): the one-sided tyre normal row and its guard against the frozen row and support (row cases, guard table, whole-step trajectories incl. bottomed samples and contact transitions, fault path, defect injection).
+- `test_tire_one_sided_ground_row.gd` (+ frozen `reference_velocity_jacobian_row_d3.gd`, `reference_tire_patch_normal_support_d3.gd`, M2.5.4 D3-2): the one-sided tyre normal row and its guard (inert ground and finite omitted ground-side Jacobians) against the frozen row and support (row cases, guard table, whole-step trajectories incl. bottomed samples and contact transitions, fault path, defect injection, and the numerical-fault regression for a non-finite ground-side Jacobian with warm starting on and off).
 - `test_hinge_active_rows.gd` (+ frozen `reference_hinge_joint_constraint.gd`, M2.5.4 D3-1): the active-row hinge equals the frozen accepted hinge byte for byte (motor/limit combinations, toggling, violation with split impulses, fault path, defect injection, motorcycle with reference hinges).
 - `test_hinge_joint.gd`: A basic hinge (static/dynamic, arbitrary orientations, gravity, impulses, axis alignment, free axial rotation via τ/I_pivot, perpendicular rotation constrained, static body unchanged);
   B angle (zero convention, signs, ±π continuity, multi-revolution, second-order misalignment, world-orientation independence); C limits (block, inside, away, never pulls outward, dynamic pair,
@@ -217,9 +217,21 @@ Sub-phase sums are `<=` their class time (the remainder is the dispatch between 
 Reading: the phase timers cost roughly 5 % of a step and the full profiled recording roughly 6 %, i.e. the effect is of the same order as the run-to-run spread, so treat it as "about 5-6 %, not negligible, not measured more finely than that". A first version that tested the class on every call measured about +14 % and was reduced to one clock read per class run (the figures above are the reduced version). Owner-machine overhead is not measured; the owner's step durations include these ~5-6 % when profiling is on. With profiling off the step is unchanged apart from null checks (the `off` row is the baseline of the same binary).
 
 ## Stage D3 validation (M2.5.4 Stage D3-1, D3-2)
-Agent-run headless results are NOT owner-machine validation. Use a base tree (the commit before the change, e.g. `git clone . ../base && git -C ../base checkout e539099`, then `godot --headless --path ../base --import`) and the candidate tree, same Godot build.
+Agent-run headless results are NOT owner-machine validation. Use a base tree (the mainline commit the candidate is based on: `git clone . ../base && git -C ../base checkout <base commit>`, then `godot --headless --path ../base --import`) and the candidate tree, same Godot build. Each candidate has its own base, focused test and baseline; do not mix them:
 
-- Equivalence suite: the full suite command above (878 tests, 24,371 checks expected with D3-2), or only the new file by loading `res://Tests/test_hinge_active_rows.gd` through any runner that calls `reset_for_test()` and each `test_*` method.
+| | D3-1 (skip inactive hinge rows) | D3-2 (one-sided static-ground tyre normal rows) |
+|---|---|---|
+| Base commit | `e539099` (merge of PR #37) | `ff8fa8d` (mainline after PR #38, D3-1 merged) |
+| Focused test | `Tests/test_hinge_active_rows.gd` | `Tests/test_tire_one_sided_ground_row.gd` |
+| Full suite at the base | 843 tests, 22,938 checks | 858 tests, 24,010 checks |
+| Full suite with the candidate | 858 tests, 24,010 checks | 884 tests, 24,477 checks (PR #39 head before the PR #39 review correction: 878 tests, 24,371 checks) |
+| Evidence | `PROFILE_ANALYSIS_D2.md` section 12 | `PROFILE_ANALYSIS_D2.md` section 13 |
+| Benchmark tool | `Tools/d3_benchmark.gd` (base and candidate trees, interleaved) | `Tools/d3_ab_benchmark.gd` (candidate tree only, in-process A/B) |
+| Digest harness | `Tools/d3_digest_harness.gd`, 7 scenarios | the same, 7 scenarios; base tree `ff8fa8d` |
+
+The numbers in the table are the verified results recorded in `PROJECT_STATE.md` (Stage D3-1 and Stage D3-2); they are the expected outcome of the full-suite command, not a substitute for running it.
+
+- Equivalence suite: the full suite command above (the expected counts of the candidate under test are in the table), or only that candidate's focused file (`res://Tests/test_hinge_active_rows.gd` for D3-1, `res://Tests/test_tire_one_sided_ground_row.gd` for D3-2) through any runner that calls `reset_for_test()` and each `test_*` method. The D3-2 digest and A/B steps below compare the candidate with `ff8fa8d`, not with the D3-1 base.
 - Whole-trajectory digest (run the SAME script on both trees, diff the output; any difference is a failure):
   `godot --headless --path <tree> --script res://Tools/d3_digest_harness.gd -- --scenario=<ride|wheelie|idle|pid|hardsteer|random|fault> [--steps=N]`
   Prints a per-step MD5 chain every 200 steps and a FINAL line (the trailing `wall_ms` differs between runs; ignore it).

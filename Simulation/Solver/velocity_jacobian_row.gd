@@ -98,7 +98,8 @@ func solve_split() -> void:
 ## operands and its operand order, the bound clamp, the accumulated impulse update and the separation between velocity_angular_b (measured)
 ## and angular_b (the wrench that is applied) exactly as in solve(). Values equal solve()'s except possibly the SIGN of an exact zero (a
 ## sum ((+-0) + B1) + B2 equals B1 + B2 in value). It must NEVER be called for a body A that has not been verified inert: the caller owns the guard
-## (TirePatchNormalSupport._ground_is_inert(), evaluated in every prepare()). Not used by any other constraint.
+## (TirePatchNormalSupport._ground_inert: the ground is inert AND linear_a, angular_a and velocity_angular_a are finite, evaluated in every prepare(); a non-finite
+## omitted Jacobian must run the general solve(), whose 0 * inf = NaN is a numerical fault the omission would hide). Not used by any other constraint.
 func solve_one_sided() -> void:
 	var bb: SimRigidBody = body_b
 	var cdot: float = linear_b.dot(bb.linear_velocity) + velocity_angular_b.dot(bb.angular_velocity)

@@ -644,6 +644,7 @@ func tangential_response_count() -> int:
 ## Re-derives the samples and rebuilds the ACTIVE rows (Jacobian, softness, bias, bounds, split correction) from the start-of-step state.
 func _update_rows(dt: float, config) -> void:
 	_dt = dt
+	_ground_inert = false  # set only by a successful row build below (M2.5.4 D3-2): an early return leaves the general path selected
 	var result: Dictionary = TirePatchSampler.sample_compressed(body_b.position, body_b.orientation, geometry, wheel_radius, plane_point, plane_normal,
 			lateral_count, circumferential_count)
 	if profiler != null and profile_wheel >= 0 and profiler.step_open:
@@ -725,13 +726,20 @@ func _update_rows(dt: float, config) -> void:
 	contact_active = true
 	_rows_by_index = kept  # rows of samples that are no longer compressed are dropped with their impulses
 	rows = new_rows
+	# M2.5.4 D3-2: the one-sided update is selected for this step only if the ground is inert AND every ground-side Jacobian it omits is finite.
+	# Evaluated here, once per prepare(), after the Jacobians exist and before the warm start (which adds only exact zeros to an inert ground).
+	_ground_inert = _ground_is_inert() and _omitted_a_terms_finite()
 
 
-## M2.5.4 Stage D3-2: true when body A (the ground) was verified INERT at the last prepare(): zero inverse mass, zero world inverse inertia and
-## linear and angular velocity that are exactly +0.0 in every component (each tested by value, so NaN or any non-zero value fails; a -0.0 component also
-## fails, because the general update would turn it into +0.0 and the one-sided update would not). Only then are the normal rows solved with
-## VelocityJacobianRow.solve_one_sided(), which omits the A-side terms that are exact zeros. The label "static" alone is NOT trusted: a static body
-## with a non-zero velocity, or any dynamic body, takes the general two-body update. False before the first prepare(). Evaluated in every prepare().
+## M2.5.4 Stage D3-2: true when, at the last prepare(), body A (the ground) was verified INERT and every ground-side Jacobian that the one-sided update
+## omits was finite. INERT = zero inverse mass, zero world inverse inertia and linear and angular velocity that are exactly +0.0 in every component (each
+## tested by value, so NaN or any non-zero value fails; a -0.0 component also fails, because the general update would turn it into +0.0 and the one-sided
+## update would not). FINITE = linear_a, angular_a and velocity_angular_a of every active row are finite (0 * inf and 0 * NaN are NaN, so a non-finite
+## ground-side Jacobian makes the general update produce a numerical fault that the one-sided update, which never evaluates those terms, would hide: the
+## row would silently run with effective mass 0). Only then are the normal rows solved with VelocityJacobianRow.solve_one_sided(). The label "static" alone is
+## NOT trusted: a static body with a non-zero velocity, or any dynamic body, takes the general two-body update, and a non-finite omitted Jacobian takes the
+## general update unchanged (nothing is sanitised, clamped or skipped). Evaluated at the end of _update_rows() in every prepare(), once per step (the
+## Jacobians and the ground state are frozen for the step), never per iteration. False before the first prepare() and after any step without rows.
 var _ground_inert: bool = false
 
 
@@ -743,6 +751,15 @@ func _ground_is_inert() -> bool:
 
 static func _is_positive_zero(v: Vector3) -> bool:
 	return v.x == 0.0 and v.y == 0.0 and v.z == 0.0 and 1.0 / v.x > 0.0 and 1.0 / v.y > 0.0 and 1.0 / v.z > 0.0
+
+
+## True when every ground-side Jacobian omitted by VelocityJacobianRow.solve_one_sided() is finite for every active row (checked on the stored row
+## vectors, so it stays correct if they are ever built differently).
+func _omitted_a_terms_finite() -> bool:
+	for row in rows:
+		if not (row.linear_a.is_finite() and row.angular_a.is_finite() and row.velocity_angular_a.is_finite()):
+			return false
+	return true
 
 
 ## The normal rows of one physical iteration, in registration order: the one-sided update when the ground is verified inert, otherwise the
@@ -758,7 +775,6 @@ func _solve_normal_rows() -> void:
 ## Stage C: the tyre's start-of-solve frame (axes, reference speed, spin) is read BEFORE the normal warm start, so the frozen values are those of
 ## the start of the solve exactly as in the one-point contact; the tangential warm start follows the warm-started normal rows.
 func prepare(dt: float, config) -> void:
-	_ground_inert = _ground_is_inert()
 	var p = profiler
 	if p != null and profile_wheel >= 0 and p.step_open:
 		# Profiled branch (M2.5.4 D1): the same four steps as below, with SimConstraint.prepare() written out so the clock can be read between its

@@ -1,39 +1,36 @@
 # Handoff
 
 **Authoritative for:** the last assignment's delivery-time snapshot — what the last agent was assigned, did, verified, left open, and what the next agent should do, **as observed at delivery**. It is replaced, not appended, by the next assignment.
-**Belongs elsewhere:** full project state and limitations → `PROJECT_STATE.md`; roadmap and milestone status → `PHASE_PLAN.md`; the candidate's measured outcome → `PROFILE_ANALYSIS_D2.md` §13. Do not duplicate them; reference them.
+**Belongs elsewhere:** full project state and limitations → `PROJECT_STATE.md`; roadmap and milestone status → `PHASE_PLAN.md`; the candidate's measured outcome and the correction details → `PROFILE_ANALYSIS_D2.md` §13 and §13.1. Do not duplicate them; reference them.
 **Update when:** a new assignment is completed or interrupted. Replace this file; never append history (Git is the history).
 Labels: **VERIFIED** (confirmed by inspection/execution), **REPORTED** (stated by an earlier agent or the user, not re-confirmed), **UNVERIFIED** (not checked).
 
 ## 1. Assignment
-M2.5.4 Stage D3-2 — one-sided static-ground update of the tyre normal rows (`PROFILE_ANALYSIS_D2.md` §6.2, §7 candidate 2). D3-1 is accepted and merged (PR #38, REPORTED by the owner). D3-2 is delivered for owner review and is **not accepted** (the owner's validation results below are REPORTED, not agent-run). D3-3 to D3-5, Stage E and M2.5.4 as a whole are not done.
+Follow-up to PR #39 (M2.5.4 Stage D3-2, one-sided static-ground update of the tyre normal rows): close two review findings. Finding 1 (P2): the one-sided guard did not establish that the omitted body-A Jacobians are finite. Finding 2 (P2): `TESTING.md` D3 validation instructions carried D3-1 references. No new optimization candidate. D3-2 remains delivered for owner review and is **not accepted**; D3-3 to D3-5, Stage E and M2.5.4 are pending.
 
 ## 2. Git observation at delivery
-Base `ff8fa8d` (PR #38 merge in `main`); branch `m2/d3-2-one-sided-ground-row`; one local commit (hash in the delivery manifest). Nothing pushed, no PR, no review, nothing merged.
+Starting point: the actual PR #39 head `10c33585bb8953be9b5a976bce774d18b92ac924` (VERIFIED: tree identical to the previously delivered agent commit; parent `ff8fa8d`); local branch `m2/d3-2-one-sided-ground-row`; one new local commit on top of it (hash and parent in the delivery manifest). Nothing pushed, no PR, no review, nothing merged.
 
-## 3. Implemented (agent-run, VERIFIED)
-- `VelocityJacobianRow.solve_one_sided()`; `TirePatchNormalSupport._ground_is_inert()` evaluated in every `prepare()` (zero inverse mass, zero world inverse inertia, linear and angular velocity exactly +0.0) and a per-iteration dispatch; everything else in `Simulation/` unchanged.
-- Frozen references `Tests/reference_velocity_jacobian_row_d3.gd`, `Tests/reference_tire_patch_normal_support_d3.gd`; `Tests/test_tire_one_sided_ground_row.gd` (20 tests, 361 checks), byte-exact, defect injection included.
-- Tools: `Tools/d3_ab_benchmark.gd` (new, in-process interleaved A/B), `Tools/d3_benchmark.gd` (tyre metrics added), `Tools/d3_digest_harness.gd` (`_ground_inert` excluded). Procedures: `TESTING.md` (Stage D3 validation, Stage D3 owner interactive validation).
+## 3. Finding 1: resolved (VERIFIED, agent-run)
+- Reproduced before the fix: a finite state whose `r_a = sample position - ground position` overflows in float32 (wheel +2e38 m, ground -2e38 m) gives `angular_a = (0.04, NaN, -inf)`, `effective_mass = 0`; the frozen general implementation aborts the step ("non-finite or invalid linear velocity ... after the constraint solve") and the optimized support did not (warm starting on: one step late, off: silently).
+- Fix: `TirePatchNormalSupport._ground_inert` is assigned at the end of `_update_rows()` (cleared at its start) as `_ground_is_inert() and _omitted_a_terms_finite()` (`linear_a`, `angular_a`, `velocity_angular_a` of every active row), once per `prepare()`, never per iteration. A non-finite omitted Jacobian runs the unchanged general update. General solver, `ConstraintRow`, split path, other constraints, frozen references: unchanged.
+- Tests: six new tests (`g1`-`g6`) in `Tests/test_tire_one_sided_ground_row.gd` (now 26 tests, 467 checks). The fault-outcome test `g4` and the real-guard control of `g5` fail on the pre-correction simulator code and pass now.
 
-## 4. Agent-run automated tests (Godot 4.7.stable.official.5b4e0cb0f, Linux x86_64, headless, 1-vCPU sandbox)
-- Base `ff8fa8d`: 858 passed, 0 failed, 0 skipped, 24,010 checks (exit 0, ~219 s).
-- With D3-2: 878 passed, 0 failed, 0 skipped, 24,371 checks (exit 0, ~212 s).
-- Whole-motorcycle digest, base versus candidate: identical in 7/7 scenarios (ride, wheelie, idle, pid, hardsteer, random, fault with 2 aborts).
-- Documented difference (fault path only): the general update writes NaN into the ground's velocity, the one-sided update does not; both abort and the world restores state (verified bytewise).
+## 4. Finding 2: resolved
+`TESTING.md` D3 validation: per-candidate table (D3-1 base `e539099`, `Tests/test_hinge_active_rows.gd`, 843/22,938 → 858/24,010; D3-2 base `ff8fa8d`, `Tests/test_tire_one_sided_ground_row.gd`, 858/24,010 → 884/24,477), equivalence-suite bullet and coverage entry corrected. Note for the owner: `AGENTS.md` says test numbers belong only in `PROJECT_STATE.md` and `HANDOFF.md`; the numbers in the `TESTING.md` table were kept because the assignment requires the expected counts there.
 
-## 5. Benchmarks
-Agent-run (headless, 1-vCPU sandbox): a first separate-process series was discarded as noise; in-process interleaved A/B, profiling off, 6 runs per scenario: paired ratio 0.917 (straight), 0.973 (steerwin), 0.925 (wheelie), 0.977 (bike down); normal-row cost per row-iteration 1,034-1,133 → 642-724 ns.
+## 5. Validation (agent-run; Godot 4.7.stable.official.5b4e0cb0f, Linux x86_64, headless, 1-vCPU sandbox)
+- Full suite, PR head before the change: `godot --headless --path . --script res://Tests/run_tests.gd -- --report=<file>` → exit 0, 878 passed, 0 failed, 0 skipped, 24,371 checks.
+- Full suite with the correction (same command): exit 0, 884 passed, 0 failed, 0 skipped, 24,477 checks.
+- Focused D3-2 file (single-file helper runner, not committed): 26 passed, 0 failed, 467 checks (includes the numerical-fault and defect-injection tests).
+- Whole-motorcycle digest, `ff8fa8d` versus the corrected tree, `Tools/d3_digest_harness.gd`: identical in 7 of 7 scenarios (ride, wheelie, idle, pid, hardsteer, random, fault; fault `aborted=2`); chains equal to the earlier D3-2 evidence.
+- Fast-path regression measurement (`Tools/d3_ab_benchmark.gd`, profile 0, 6 runs per scenario, trajectories identical in all 24 runs): paired ratio medians before / after the correction 0.9173 / 0.9155, 0.9731 / 0.9743, 0.9247 / 0.9224, 0.9770 / 0.9762 (straight, steerwin, wheelie, bike down): within the run-to-run spread; no performance claim is made.
+- Formatting/static checks: the project has no formatter or linter configuration; the scripts parse and run (import exit 0). `git diff --check` clean (see the delivery report).
 
-REPORTED by the owner (not run by the agent; raw files supplied by the owner and analysed by the agent), AMD Ryzen 5 2600, Windows 10 Pro, Godot 4.7.2-stable official debug build: digest harness base versus candidate IDENTICAL in 7/7 scenarios; A/B (6 runs per scenario, trajectories identical) paired ratio 0.922 / 0.974 / 0.928 / 0.979, one-sided faster in 89-99 % of pairs; per-row-iteration normal-row cost 2,100 → 1,380 ns in the A/B; interactive phase-profiled recordings (3 riding + 2 bike-down per tree, `git_commit` `ff8fa8d` versus the owner's `724eadc`): riding profiled step -7.4 % (p95 -8.1 %), normal rows -31 to -32 % per row-iteration, tyre physical -20 to -22 %; bike down (front tyre unloaded, box contacts about 1,620 us) -0.9 %; unchanged hinge and box-contact classes within 0.9 %. Tables: `PROFILE_ANALYSIS_D2.md` §13. Retained on that evidence.
+## 6. Limitations
+- The owner-machine benchmark and the ten interactive recordings (`PROFILE_ANALYSIS_D2.md` §13, REPORTED) were measured on the version before this correction and were not repeated; the agent's A/B shows no measurable change.
+- The overflow scenario needs positions of about 1e38 m; it is a numerical-robustness case, not a physical operating regime.
+- Frame time/FPS, a front-unloaded recording, the split path and box-contact rows remain unmeasured or unattempted. The helper `run_one.gd` is not committed.
 
-## 6. Measured but rejected / not attempted
-Rejected: none. Not attempted: the split path (2.2-5.0 % of the profiled step for both wheels), box-contact rows, D3-3, D3-4, D3-5, Stage E.
-
-## 7. Limitations of the evidence
-- Synthetic headless scenarios plus a small number of hand-ridden recordings (3 riding + 2 bike-down per tree, no front-unloaded recording); recordings are instrumented step times, not frame time or FPS (not measured).
-- The owner's profiler overhead (+6.3 % to +7.3 %, separate runs) is informational; the agent's own overhead measurement was not possible (sandbox noise); `Tools/profile_overhead_benchmark.gd` was not run.
-- The helper `run_one.gd` (single-file test runner) is not committed.
-
-## 8. Outstanding owner actions
-Review and merge or reject D3-2; the next candidate's session starts only after that. Optional: a front-unloaded interactive recording and frame-time/FPS measurements.
+## 7. Outstanding owner actions
+Review the follow-up commit on PR #39, optionally repeat the digest harness and the A/B on the corrected code on the target machine (`TESTING.md`, Stage D3 validation), then merge or reject D3-2. The next candidate's session starts only after that.

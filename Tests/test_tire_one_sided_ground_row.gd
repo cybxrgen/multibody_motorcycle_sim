@@ -1,6 +1,7 @@
 extends "res://Tests/sim_test_case.gd"
 ## M2.5.4 Stage D3-2: the tyre normal rows use a ONE-SIDED update (VelocityJacobianRow.solve_one_sided(), body A omitted) only while the ground
-## body is verified inert at prepare() (TirePatchNormalSupport._ground_is_inert()); every other case runs the unchanged general two-body update.
+## body is verified inert AND every ground-side Jacobian it omits is finite at prepare() (TirePatchNormalSupport._ground_inert); every other case runs the
+## unchanged general two-body update.
 ## The oracles are FROZEN copies of the code before this change: Tests/reference_velocity_jacobian_row_d3.gd (the row at ff8fa8d) and
 ## Tests/reference_tire_patch_normal_support_d3.gd (the support with its normal rows pinned to the general update).
 ##
@@ -59,6 +60,12 @@ class LabelOnlyGuardSupport extends "res://Simulation/Motorcycle/tire_patch_norm
 		return body_a.inverse_mass == 0.0
 
 
+## Defect (the review finding on PR #39): the guard checks only that the ground is inert and ignores whether the omitted ground-side Jacobians are finite.
+class InertOnlyGuardSupport extends "res://Simulation/Motorcycle/tire_patch_normal_support.gd":
+	func _omitted_a_terms_finite() -> bool:
+		return true
+
+
 ## Row defects: solve_one_sided() measuring the wrench Jacobian instead of the velocity-side one; and one that drops the bound clamp.
 class WrenchInCdotRow extends "res://Simulation/Solver/velocity_jacobian_row.gd":
 	func solve_one_sided() -> void:
@@ -109,6 +116,10 @@ func _rig(script, opts: Dictionary = {}) -> Dictionary:
 	var u: Vector3 = q * Vector3.RIGHT
 	wheel.linear_velocity = opts.get("velocity", Vector3.ZERO)
 	wheel.angular_velocity = -u * opts.get("spin", 0.0) + opts.get("omega", Vector3.ZERO)
+	if opts.has("ground_position"):
+		ground.position = opts["ground_position"]
+	if opts.has("wheel_position"):
+		wheel.position = opts["wheel_position"]
 	ground.linear_velocity = opts.get("ground_velocity", Vector3.ZERO)
 	ground.angular_velocity = opts.get("ground_omega", Vector3.ZERO)
 	w.add_body(ground)
@@ -670,3 +681,122 @@ func test_f3_defect_injection_row_level_regressions_are_detected() -> void:
 				control += 1
 		check(detected >= 10, "DEFECT INJECTION: %s is detected by the row comparison (%d of 40 cases)" % [pair[0], detected])
 		check(control == 40, "control: the real one-sided row passes the same 40 cases (%d)" % control)
+
+
+# --- Finite omitted ground-side Jacobians (review finding on PR #39) ---------------------------------------------------------------------
+
+## The state of the overflow scenario is FINITE everywhere (positions 2e38 m apart on the x axis, every velocity zero or finite); only the float32
+## subtraction `sample position - ground position` overflows, which makes the ground-side Jacobian angular_a = -(r_a x n) (and velocity_angular_a) non-finite.
+const OVERFLOW_OPTS: Dictionary = {"height": 0.30, "ground_position": Vector3(-2.0e38, 0.0, 0.0), "wheel_position": Vector3(2.0e38, 0.30, 0.0)}
+
+
+func _all_finite_state(rig: Dictionary) -> bool:
+	for body in [rig.ground, rig.wheel]:
+		if not (body.position.is_finite() and body.linear_velocity.is_finite() and body.angular_velocity.is_finite() and is_finite(body.orientation.x)
+				and is_finite(body.orientation.w)):
+			return false
+	return true
+
+
+func test_g1_finite_inert_rows_stay_eligible_and_every_omitted_vector_is_finite() -> void:
+	var rig: Dictionary = _rig(TirePatchNormalSupport, {"height": R - 0.012, "velocity": Vector3(0.0, 0.0, -2.0), "spin": 6.0})
+	var s = rig.support
+	s.prepare(DT, rig.world.config)
+	check(s.rows.size() > 10, "a real patch (%d rows)" % s.rows.size())
+	var finite_vectors: int = 0
+	for row in s.rows:
+		if row.linear_a.is_finite() and row.angular_a.is_finite() and row.velocity_angular_a.is_finite():
+			finite_vectors += 1
+	check(finite_vectors == s.rows.size(), "every omitted ground-side Jacobian is finite (%d of %d rows)" % [finite_vectors, s.rows.size()])
+	check(s._omitted_a_terms_finite(), "the finiteness check agrees")
+	check(s._ground_inert, "inert ground + finite Jacobians: the one-sided path is selected")
+	# Large but finite ground-side Jacobians (1e30 m apart) stay eligible and match the frozen support bytewise: only a NON-finite value is excluded.
+	var big: Dictionary = {"height": R - 0.012, "ground_position": Vector3(-1.0e30, 0.0, 0.0), "wheel_position": Vector3(1.0e30, R - 0.012, 0.0), "spin": 4.0}
+	var c: Dictionary = _run_pair("large finite ground-side Jacobians", big, 40)
+	check(c.row_steps > 20 and c.one_sided_steps == c.row_steps, "large finite Jacobians keep the one-sided path (%d of %d steps)" % [c.one_sided_steps, c.row_steps])
+
+
+func test_g2_the_finiteness_check_covers_each_omitted_vector_and_each_kind_of_non_finite_value() -> void:
+	var rig: Dictionary = _rig(TirePatchNormalSupport, {"height": R - 0.012})
+	var s = rig.support
+	s.prepare(DT, rig.world.config)
+	check(s._omitted_a_terms_finite() and s._ground_inert, "premise: eligible before any change")
+	for field in ["linear_a", "angular_a", "velocity_angular_a"]:
+		for bad in [Vector3(NAN, 0.0, 0.0), Vector3(0.0, INF, 0.0), Vector3(0.0, 0.0, -INF)]:
+			for index in [0, s.rows.size() - 1]:
+				var row = s.rows[index]
+				var saved: Vector3 = row.get(field)
+				row.set(field, bad)
+				check(not s._omitted_a_terms_finite(), "%s = %s on row %d is detected" % [field, bad, index])
+				row.set(field, saved)
+				check(s._omitted_a_terms_finite(), "restored: %s on row %d finite again" % [field, index])
+
+
+func test_g3_overflowing_ground_side_jacobian_from_a_finite_state_selects_the_general_path() -> void:
+	var rig: Dictionary = _rig(TirePatchNormalSupport, OVERFLOW_OPTS)
+	check(_all_finite_state(rig), "premise: the whole input state is finite")
+	var s = rig.support
+	check(s._ground_is_inert(), "before prepare(): the ground itself is inert (static, zero velocity), so only the Jacobian condition can reject the one-sided path")
+	s.prepare(DT, rig.world.config)
+	check(s.rows.size() > 0, "the sample rows exist (%d)" % s.rows.size())
+	var nonfinite: int = 0
+	for row in s.rows:
+		if not (row.angular_a.is_finite() and row.velocity_angular_a.is_finite()):
+			nonfinite += 1
+	check(nonfinite == s.rows.size(), "the ground-side Jacobian overflows to a non-finite value in every row (%d of %d)" % [nonfinite, s.rows.size()])
+	check(not s._omitted_a_terms_finite() and not s._ground_inert, "the one-sided path is rejected")
+	# The unchanged warm start (general path) multiplies the non-finite Jacobian by the zero inverse inertia (0 * inf = NaN): the ground's angular velocity is
+	# no longer finite after prepare(), exactly as for the frozen support (g4 compares the whole state).
+	check(not s.body_a.angular_velocity.is_finite(), "the general-path warm start propagates the non-finite Jacobian into the ground state, as in the frozen implementation")
+
+
+func _step_outcome(rig: Dictionary) -> Dictionary:
+	var ok: bool = rig.world.step()
+	return {"ok": ok, "fault": rig.world.numerical_fault}
+
+
+func test_g4_numerical_fault_matches_the_frozen_general_implementation_with_and_without_warm_starting() -> void:
+	for warm in [true, false]:
+		var tag: String = "warm starting %s" % ("on" if warm else "off")
+		var live: Dictionary = _rig(TirePatchNormalSupport, OVERFLOW_OPTS)
+		var ref: Dictionary = _rig(RefSupport, OVERFLOW_OPTS)
+		check(_all_finite_state(live) and _all_finite_state(ref), "%s: premise: finite input state" % tag)
+		live.world.config.warm_starting = warm
+		ref.world.config.warm_starting = warm
+		for step in 3:
+			var o_live: Dictionary = _step_outcome(live)
+			var o_ref: Dictionary = _step_outcome(ref)
+			check(not o_ref.ok and o_ref.fault != "", "%s, step %d: the frozen general implementation detects a numerical fault" % [tag, step])
+			check(not o_live.ok, "%s, step %d: the optimized implementation detects it too (not suppressed)" % [tag, step])
+			check(o_live.fault == o_ref.fault, "%s, step %d: the same fault is reported (live: %s)" % [tag, step, o_live.fault.substr(0, 120)])
+			var d: String = _first_difference(_digest(live), _digest(ref))
+			check(d == "", "%s, step %d: identical state after the abort (%s)" % [tag, step, d])
+			live.world.clear_numerical_fault()
+			ref.world.clear_numerical_fault()
+		check(not live.support._ground_inert, "%s: the general path was used" % tag)
+
+
+func test_g5_defect_injection_a_guard_that_ignores_the_omitted_jacobians_hides_the_fault() -> void:
+	for warm in [true, false]:
+		var tag: String = "warm starting %s" % ("on" if warm else "off")
+		var bad: Dictionary = _rig(InertOnlyGuardSupport, OVERFLOW_OPTS)
+		var ref: Dictionary = _rig(RefSupport, OVERFLOW_OPTS)
+		var good: Dictionary = _rig(TirePatchNormalSupport, OVERFLOW_OPTS)
+		for rig in [bad, ref, good]:
+			rig.world.config.warm_starting = warm
+		var o_bad: Dictionary = _step_outcome(bad)
+		var o_ref: Dictionary = _step_outcome(ref)
+		var o_good: Dictionary = _step_outcome(good)
+		check(not o_ref.ok, "%s: the frozen general implementation faults" % tag)
+		check(o_bad.ok, "DEFECT INJECTION: %s: the pre-correction guard (inert ground only) lets the step succeed where the general implementation faults, and the comparison detects it" % tag)
+		check(not o_good.ok and o_good.fault == o_ref.fault, "%s: control: the real guard reports the same fault as the general implementation" % tag)
+
+
+func test_g6_a_finite_ground_side_jacobian_does_not_fault_and_matches_the_frozen_support_over_a_run() -> void:
+	# The complement of g4: with finite ground-side Jacobians nothing faults in either implementation and they stay bytewise equal for a whole run.
+	for warm in [true, false]:
+		var before: Callable = func(_step: int, rig: Dictionary) -> void:
+			rig.world.config.warm_starting = warm
+		var opts: Dictionary = {"height": R - 0.014, "velocity": Vector3(0.0, 0.0, -2.0), "spin": 6.45}
+		var c: Dictionary = _run_pair("finite Jacobians, warm starting %s" % ("on" if warm else "off"), opts, 120, TirePatchNormalSupport, RefSupport, before)
+		check(c.steps == 120 and c.one_sided_steps == c.row_steps and c.row_steps > 100, "no fault, one-sided path on every contact step (%d of %d)" % [c.one_sided_steps, c.row_steps])
