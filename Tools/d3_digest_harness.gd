@@ -9,7 +9,7 @@ const MotorcycleBuilder = preload("res://Simulation/Motorcycle/motorcycle_builde
 const MotorcyclePrototype = preload("res://Simulation/Motorcycle/motorcycle_prototype.gd")
 const SimConstraintScript = preload("res://Simulation/Solver/sim_constraint.gd")
 
-const EXCLUDED: Array = ["_physical_rows", "_split_rows", "profiler", "body_a", "body_b"]
+const EXCLUDED: Array = ["_physical_rows", "_split_rows", "_ground_inert", "profiler", "body_a", "body_b"]
 const ROW_FIELDS: Array = ["linear_a", "angular_a", "linear_b", "angular_b", "bias", "softness", "effective_mass", "accumulated_impulse", "min_impulse",
 	"max_impulse", "split_enabled", "split_bias", "split_min_impulse", "split_max_impulse", "split_accumulated_impulse", "velocity_angular_a", "velocity_angular_b"]
 

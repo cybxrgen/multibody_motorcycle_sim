@@ -297,7 +297,7 @@ Both exit 0. Rank/Spearman unit tests (no recordings needed): `python3 Tools/tes
 
 ## 12. Stage D3-1 outcome: skip inactive hinge rows (§6.1, candidate 1)
 
-**Status:** implemented, measured by the implementing agent in a headless sandbox, and re-measured by the owner on the owner's machine (below); retained on that evidence. **Not accepted: acceptance and merge are the owner's decision. Interactive (riding) validation is still outstanding.** Commit and delivery identity are in `HANDOFF.md`.
+**Status:** accepted by the owner and merged (PR #38) after the owner-machine results below. Commit and delivery identity of the original delivery are in git history.
 
 **Implementation.** `HingeJointConstraint` keeps its 8 rows (`rows`, identities, prepare, warm start, finish and accessors unchanged) and visits only rows that can change state. `_update_rows()` rebuilds a physical list (rows 0-4; the motor row only if `motor_enabled and motor_max_torque > 0`; both limit rows only if `limit_enabled`) and a split list (rows with `split_enabled`), in registration order, every `prepare()`. `solve_iteration()` / `solve_split_iteration()` are overridden in the hinge; `SimConstraint`, `ConstraintRow` and the solver are untouched. Before the first `prepare()` every row is visited, as before.
 
@@ -382,3 +382,296 @@ Per-class attribution (timers on, 3 repetitions, median of runs, microseconds pe
 **Decision.** Retained: the hinge-class improvement is repeatable (physical time down by about 30 % in both environments), the whole-step median is faster in all four scenarios in both environments (agent sandbox: paired median ratio 0.935-0.960, faster in 5-6 of 6 pairs; owner machine: 0.938-0.953, faster in 6 of 6 pairs in every scenario) and no scenario regressed. The sandbox spread is large (single runs between 0.81 and 1.21 of base), so the sandbox figure is only a few percent; the owner-machine figure, about 5 % of the fixed step, is the better estimate. Acceptance and merge remain the owner's decision. Profiler overhead in the table is informational (3 repetitions) and is not a claim about the owner's machine.
 
 **Revised understanding.** The hinge is a modest part of the step (about 1,150 us of about 4,100 us in the base: prepare, physical and split); skipping its inactive rows removes roughly a fifth of that. The remaining D3 candidates (D3-2 to D3-5) were not attempted here.
+
+## 13. Stage D3-2 outcome: one-sided static-ground update of the tyre normal rows (§6.2, candidate 2)
+
+**Status:** implemented, equivalence-tested and measured by the implementing agent in a headless sandbox, and re-run by the owner on the owner's machine (digest harness, A/B benchmark, interactive recordings; REPORTED below, the agent did not run them); **retained on that evidence; not accepted: acceptance and merge are the owner's decision.** Base: `main` `ff8fa8d` (PR #38 merged, D3-1 included). Commit and delivery identity are in `HANDOFF.md`.
+
+**Implementation (tyre normal rows only; box-contact rows, the split path, `ConstraintRow`, `SimConstraint`, the solver and everything in section 5 of the assignment untouched).**
+- `VelocityJacobianRow.solve_one_sided()`: `solve()` without the body-A terms. The B-side expressions keep their operands and order (`cdot = linear_b.dot(v_b) + velocity_angular_b.dot(w_b)`, then bias/softness, the clamp, the accumulated impulse, `linear_b * (inverse_mass_b * delta)` and `inverse_inertia_world_b * (angular_b * delta)`); `velocity_angular_b` (measured) and `angular_b` (the wrench) stay separate.
+- `TirePatchNormalSupport._ground_is_inert()` is evaluated in **every `prepare()`** and stored in `_ground_inert`: body A must have `inverse_mass == 0`, `inverse_inertia_world` equal to the zero basis, and linear and angular velocity that are exactly **+0.0** in every component. The label "static" is not trusted; NaN, any non-zero value and a `-0.0` component send the support to the general update. `_solve_normal_rows()` dispatches per physical iteration: one-sided rows if the flag is set, otherwise `SimConstraint.solve_iteration()` (every row's unchanged `solve()`). Row order, bounds, warm start, split pass, aggregate, tangential response and the profiled branches are unchanged. The flag is false before the first `prepare()`.
+- Why +0.0 and not `== 0`: the general update turns a `-0.0` ground velocity into `+0.0` (`-0.0 + (+0.0)`), the one-sided update would leave it; the strict guard keeps every compared byte equal.
+- Correction after the PR #39 review (Finding 1; see the follow-up subsection at the end of this section): the flag is now evaluated at the end of `_update_rows()` and additionally requires `linear_a`, `angular_a` and `velocity_angular_a` of every active row to be finite; a non-finite omitted Jacobian runs the unchanged general update.
+
+**Equivalence evidence (byte level, no tolerance; the numbers of this block are those of the original delivery, the follow-up subsection below adds 6 tests and 106 checks and gives the current totals).**
+- Frozen references: `Tests/reference_velocity_jacobian_row_d3.gd` (the row at `ff8fa8d`, verbatim) and `Tests/reference_tire_patch_normal_support_d3.gd` (the live support with `_solve_normal_rows()` pinned to the general loop). New tests: `Tests/test_tire_one_sided_ground_row.gd`, 20 tests, 361 checks.
+- Row level, inert ground, free / bottoming (clamped) / closed bounds, 120 random rows over 6 consecutive solves: bytes equal in 120 of 120 cases. The general `solve()` equals the frozen row bytewise for an inert, a moving-static and a dynamic body A. Finite overflow inputs: bytewise identical. NaN and inf inputs: the row fields and body B equal the frozen row's; the one **documented difference** (fault path only, same class as D3-1) is that the general update writes NaN into the GROUND's velocity (`0 * NaN`) and the one-sided update leaves it at exactly 0. The step aborts in both and `SimWorld` restores every body; verified bytewise at world level (below).
+- Guard: true for the production-like ground; false for a static ground with a tiny non-zero linear or angular velocity, with NaN, with a non-zero inverse inertia, and for a dynamic body A; re-evaluated in both directions every step; a `-0.0` ground takes the general path for the first step only (which writes `+0.0`) and the run equals the frozen support bytewise.
+- Support level, whole `world.step()` trajectories against the frozen support, per-step digest of both bodies and every script variable of the support (all rows field by field including `velocity_angular_*`, the warm-start dictionary, tangential carried impulses, aggregate, tyre-response state): unbottomed settling with spin and speed; persistently bottomed samples (more than 100 bottomed steps); a hop with separation and re-contact; camber + yaw + lateral motion; the Stage B patch without a tyre; a static ground with a non-zero vertical velocity and tilted spin (general path on every step); toggles during one run (ground starts and stops moving, surface friction changes); a dynamic body A driven in place. All bytewise identical on every step. The existing tyre suites (`test_tire_patch_normal_support`, `test_tire_patch_force_integration`, `test_tire_regression`, the motorcycle patch integration tests) pass unchanged.
+- Fault path: a NaN written into the wheel velocity inside the solve: both supports abort with the same fault, the state after the abort and warm-start reset and during 90 recovery steps is bytewise identical.
+- Defect injection (all detected, each with a passing control): a bypassed guard and a guard that only checks the static label, both on a ground that moves vertically; a guard evaluated once and never again; a one-sided row that measures the wrench Jacobian; a one-sided row without the bound clamp. (A ground moving horizontally or spinning about the vertical axis has exactly zero effect on a normal row; the injected scenarios use a vertical velocity and a tilted spin so that a wrong path is observable.)
+- Whole-motorcycle digest (`Tools/d3_digest_harness.gd`, `main` `ff8fa8d` versus the candidate): identical per-step chains in 7 of 7 scenarios (ride, wheelie, idle, pid, hardsteer, random with mode switches, injected fault with 2 aborted steps). The harness now also excludes the new private flag `_ground_inert`, which the base tree does not have.
+- Full suite: 878 passed, 0 failed, 0 skipped, 24,371 checks (base `ff8fa8d`: 858 passed, 24,010 checks).
+
+**Measured outcome (agent-run headless, 1-vCPU sandbox, Godot 4.7.stable.official.5b4e0cb0f; NOT owner-machine validation).** Fixed-step time only (frame time and FPS were not measured). Scenarios are the synthetic D3 scenarios: `straight` (throttle 1, no steering, both tyres in contact), `steerwin` (throttle 1, small steering windows; the bike topples after about 13 m), `wheelie` (throttle 1 plus 3000 N*m pitch pulses; the front tyre is unloaded for roughly 100 steps per pulse) and `box` (no input; the bike tips over and lies down). None is the D2 riding population, and `box` was not checked against the D2 proxy `box_contact.physical_us > 1000`.
+- Method change, recorded honestly: a first series with separate base and candidate processes (6 interleaved repetitions, `Tools/d3_benchmark.gd`) was **discarded**: in that session the same tree varied between about 3,400 and 6,300 us from run to run (paired ratios 0.66-1.32), so no conclusion could be drawn. The series below was measured with `Tools/d3_ab_benchmark.gd`, which steps two identical motorcycle worlds ALTERNATELY in one process (production build versus the same build with the reference support, i.e. the pre-change general update, order swapped every other pair), so machine noise hits both equally. The trajectories of the two worlds were identical at the end of every run. The first 200 pairs are warm-up and excluded; each run is 1,200 measured pairs.
+- Profiling off, 6 runs per scenario (microseconds per step; ratio = one-sided / general, per run the median of the per-pair ratios):
+
+| Scenario | Run | One-sided median (us) | General median (us) | Paired ratio median (q25-q75) | One-sided faster in pairs | Identical trajectories |
+|---|---|---|---|---|---|---|
+| straight | 1 | 3890 | 4238 | 0.920 (0.893-0.948) | 89 % | true |
+| straight | 2 | 5418 | 5917 | 0.914 (0.897-0.933) | 94 % | true |
+| straight | 3 | 3820 | 4155 | 0.918 (0.901-0.935) | 96 % | true |
+| straight | 4 | 3669 | 4000 | 0.917 (0.897-0.936) | 92 % | true |
+| straight | 5 | 4951 | 5471 | 0.918 (0.897-0.938) | 94 % | true |
+| straight | 6 | 5317 | 5800 | 0.915 (0.894-0.935) | 92 % | true |
+| steerwin | 1 | 3459 | 3783 | 0.971 (0.927-0.996) | 79 % | true |
+| steerwin | 2 | 4045 | 4199 | 0.969 (0.923-1.004) | 72 % | true |
+| steerwin | 3 | 3669 | 3866 | 0.973 (0.931-0.999) | 76 % | true |
+| steerwin | 4 | 4731 | 4849 | 0.974 (0.929-1.004) | 72 % | true |
+| steerwin | 5 | 5199 | 5456 | 0.973 (0.935-1.001) | 74 % | true |
+| steerwin | 6 | 4715 | 4770 | 0.973 (0.939-1.000) | 75 % | true |
+| wheelie | 1 | 3796 | 4129 | 0.921 (0.896-0.952) | 90 % | true |
+| wheelie | 2 | 3836 | 4184 | 0.924 (0.905-0.951) | 90 % | true |
+| wheelie | 3 | 5251 | 5697 | 0.929 (0.905-0.959) | 89 % | true |
+| wheelie | 4 | 3666 | 4004 | 0.924 (0.897-0.961) | 87 % | true |
+| wheelie | 5 | 4110 | 4451 | 0.932 (0.901-0.968) | 85 % | true |
+| wheelie | 6 | 3712 | 4072 | 0.926 (0.897-0.958) | 89 % | true |
+| box (bike down) | 1 | 3872 | 4027 | 0.975 (0.925-1.005) | 71 % | true |
+| box (bike down) | 2 | 4538 | 4539 | 0.982 (0.940-1.003) | 72 % | true |
+| box (bike down) | 3 | 4600 | 4668 | 0.979 (0.953-0.995) | 80 % | true |
+| box (bike down) | 4 | 3599 | 3867 | 0.971 (0.928-0.999) | 76 % | true |
+| box (bike down) | 5 | 4959 | 5015 | 0.980 (0.944-1.003) | 73 % | true |
+| box (bike down) | 6 | 3259 | 3352 | 0.975 (0.947-0.994) | 80 % | true |
+
+| Scenario | One-sided median of run medians (min-max) | General (min-max) | Paired ratio, median of the 6 runs (min-max) | Gain | One-sided faster in pairs (min-max over runs) |
+|---|---|---|---|---|---|
+| straight | 4420 (3669-5418) | 4854 (4000-5917) | 0.917 (0.914-0.920) | 8.3 % | 93 % (89-96) |
+| steerwin | 4380 (3459-5199) | 4484 (3783-5456) | 0.973 (0.969-0.974) | 2.7 % | 75 % (72-79) |
+| wheelie | 3816 (3666-5251) | 4156 (4004-5697) | 0.925 (0.921-0.932) | 7.5 % | 89 % (85-90) |
+| box (bike down) | 4205 (3259-4959) | 4283 (3352-5015) | 0.977 (0.971-0.982) | 2.3 % | 74 % (71-80) |
+
+- Per-class attribution, D1 timers attached to both worlds (the profiler adds overhead to both equally; 3 runs, median of runs):
+
+| Scenario | Quantity (us per step unless noted) | One-sided | General | Ratio |
+|---|---|---|---|---|
+| straight | front normal rows | 360.4 | 580.1 | 0.621 |
+| straight | rear normal rows | 281.9 | 451.1 | 0.625 |
+| straight | front normal rows, ns per row-iteration | 642.5 | 1034.1 | 0.621 |
+| straight | rear normal rows, ns per row-iteration | 652.5 | 1044.2 | 0.625 |
+| straight | front tyre physical stage | 654.6 | 880.0 | 0.744 |
+| straight | rear tyre physical stage | 535.6 | 711.0 | 0.753 |
+| straight | front tyre split stage | 109.6 | 111.4 | 0.984 |
+| straight | rear tyre split stage | 89.5 | 86.0 | 1.041 |
+| straight | hinge physical (unchanged class, noise reference) | 509.9 | 494.4 | 1.031 |
+| straight | profiled core step | 4348.8 | 4712.0 | 0.923 |
+| steerwin | front normal rows | 95.3 | 153.3 | 0.621 |
+| steerwin | rear normal rows | 218.5 | 347.0 | 0.630 |
+| steerwin | front normal rows, ns per row-iteration | 669.9 | 1078.0 | 0.621 |
+| steerwin | rear normal rows, ns per row-iteration | 713.5 | 1133.1 | 0.630 |
+| steerwin | front tyre physical stage | 189.6 | 248.3 | 0.763 |
+| steerwin | rear tyre physical stage | 496.3 | 623.6 | 0.796 |
+| steerwin | front tyre split stage | 38.8 | 38.8 | 1.001 |
+| steerwin | rear tyre split stage | 73.2 | 72.8 | 1.006 |
+| steerwin | hinge physical (unchanged class, noise reference) | 551.2 | 545.7 | 1.010 |
+| steerwin | profiled core step | 4740.5 | 4901.5 | 0.967 |
+| wheelie | front normal rows | 270.3 | 433.1 | 0.624 |
+| wheelie | rear normal rows | 281.7 | 452.9 | 0.622 |
+| wheelie | front normal rows, ns per row-iteration | 661.6 | 1060.2 | 0.624 |
+| wheelie | rear normal rows, ns per row-iteration | 668.7 | 1075.0 | 0.622 |
+| wheelie | front tyre physical stage | 491.2 | 653.6 | 0.752 |
+| wheelie | rear tyre physical stage | 531.6 | 705.6 | 0.753 |
+| wheelie | front tyre split stage | 87.5 | 87.6 | 0.999 |
+| wheelie | rear tyre split stage | 87.4 | 88.2 | 0.991 |
+| wheelie | hinge physical (unchanged class, noise reference) | 510.5 | 509.8 | 1.001 |
+| wheelie | profiled core step | 4182.5 | 4539.0 | 0.921 |
+| box (bike down) | front normal rows | 81.8 | 129.3 | 0.633 |
+| box (bike down) | rear normal rows | 164.4 | 256.8 | 0.640 |
+| box (bike down) | front normal rows, ns per row-iteration | 674.3 | 1065.3 | 0.633 |
+| box (bike down) | rear normal rows, ns per row-iteration | 724.1 | 1131.2 | 0.640 |
+| box (bike down) | front tyre physical stage | 166.0 | 213.8 | 0.777 |
+| box (bike down) | rear tyre physical stage | 444.4 | 540.7 | 0.822 |
+| box (bike down) | front tyre split stage | 35.8 | 36.3 | 0.984 |
+| box (bike down) | rear tyre split stage | 55.4 | 56.0 | 0.989 |
+| box (bike down) | hinge physical (unchanged class, noise reference) | 522.0 | 513.0 | 1.018 |
+| box (bike down) | profiled core step | 4090.7 | 4212.6 | 0.971 |
+
+- The profiler overhead itself could not be measured here: comparing separate runs with the timers on and off gave differences between -9 % and +14 %, which is the sandbox drift, not overhead; no uninstrumented claim is derived from the timers-on runs (the whole-step figures above come from the profiling-off runs only). The existing no-profiler benchmark (`Tools/profile_overhead_benchmark.gd`) was not run.
+- Reading: the cost of a normal row falls from 1,034-1,133 to 642-724 ns per row-iteration (-36 to -38 %) for both wheels, the tyre physical stage (both wheels, general -> one-sided, us per step) from 1591 to 1190 in `straight` and 1368 to 1016 in `wheelie` (about -25 %) and from 878 to 696 in `steerwin` and 747 to 604 when the bike is down (about -21 % and -19 %), and the fixed step by 8 % (straight, wheelie) or 2-3 % (steerwin, bike down). Normal-row time of both wheels per step, general -> one-sided, in us: straight 1,031 -> 642, wheelie 895 -> 553, steerwin 508 -> 322, bike down 382 -> 245; the absolute saving (about 390, 340, 190 and 140 us per step) follows the number of active rows, which is why the two scenarios with fewer active rows gain less. The split stage and the hinge class are unchanged (ratios 0.98-1.04: noise), as expected.
+- Split path: not optimized. Its measured stage cost is 36-110 us per wheel per step (2.2-5.0 % of the profiled step for both wheels together) and it was not changed; evaluating it separately would need its own benchmark.
+
+**Owner-machine results (REPORTED by the owner; the agent did not run them; the raw files `digest_*.txt`, `ab_p0.txt`, `ab_p1.txt` and ten `.jsonl` recordings were supplied by the owner and analysed by the agent).** Machine: AMD Ryzen 5 2600, Windows 10 Pro (10.0.19045), Godot 4.7.2-stable (official), debug build. The owner built a base tree (`ff8fa8d`) and a candidate tree (`ff8fa8d` plus the D3-2 patch applied with `git am`; the candidate recordings carry `git_commit` `724eadc`, the owner's local commit).
+- Digest harness (`Tools/d3_digest_harness.gd`, run on both trees): IDENTICAL in 7 of 7 scenarios (ride, wheelie, idle, pid, hardsteer, random, fault; the fault run shows `aborted=2`). Chain values are build-specific and are not recorded.
+- In-process A/B benchmark, profiling off (`Tools/d3_ab_benchmark.gd`, 6 runs per scenario, 1,200 measured pairs each, trajectories identical in every run). One-sided build versus the pre-change general update, microseconds per step:
+
+| Scenario | Run | One-sided median (us) | General median (us) | Paired ratio median (q25-q75) | One-sided faster in pairs | Identical trajectories |
+|---|---|---|---|---|---|---|
+| straight | 1 | 8165 | 8859 | 0.922 (0.913-0.931) | 98 % | true |
+| straight | 2 | 8221 | 8886 | 0.925 (0.917-0.933) | 99 % | true |
+| straight | 3 | 8263 | 8952 | 0.924 (0.915-0.932) | 99 % | true |
+| straight | 4 | 8273 | 8976 | 0.922 (0.912-0.931) | 99 % | true |
+| straight | 5 | 8174 | 8857 | 0.922 (0.914-0.930) | 99 % | true |
+| straight | 6 | 8197 | 8884 | 0.922 (0.913-0.931) | 98 % | true |
+| steerwin | 1 | 8049 | 8672 | 0.974 (0.943-0.989) | 86 % | true |
+| steerwin | 2 | 7982 | 8615 | 0.975 (0.946-0.988) | 90 % | true |
+| steerwin | 3 | 8204 | 8843 | 0.973 (0.943-0.987) | 89 % | true |
+| steerwin | 4 | 8191 | 8900 | 0.974 (0.942-0.989) | 89 % | true |
+| steerwin | 5 | 8098 | 8723 | 0.975 (0.943-0.990) | 88 % | true |
+| steerwin | 6 | 8041 | 8720 | 0.975 (0.942-0.988) | 89 % | true |
+| wheelie | 1 | 8032 | 8699 | 0.928 (0.917-0.945) | 94 % | true |
+| wheelie | 2 | 8151 | 8815 | 0.928 (0.916-0.948) | 91 % | true |
+| wheelie | 3 | 8175 | 8850 | 0.928 (0.915-0.948) | 93 % | true |
+| wheelie | 4 | 8115 | 8779 | 0.927 (0.917-0.945) | 94 % | true |
+| wheelie | 5 | 8085 | 8736 | 0.928 (0.916-0.946) | 93 % | true |
+| wheelie | 6 | 8053 | 8696 | 0.928 (0.916-0.945) | 92 % | true |
+| box (bike down) | 1 | 7210 | 7334 | 0.978 (0.959-0.989) | 91 % | true |
+| box (bike down) | 2 | 7328 | 7454 | 0.980 (0.958-0.988) | 91 % | true |
+| box (bike down) | 3 | 7368 | 7503 | 0.979 (0.955-0.991) | 89 % | true |
+| box (bike down) | 4 | 7198 | 7322 | 0.978 (0.960-0.990) | 91 % | true |
+| box (bike down) | 5 | 7186 | 7292 | 0.980 (0.963-0.991) | 91 % | true |
+| box (bike down) | 6 | 7207 | 7327 | 0.979 (0.959-0.988) | 92 % | true |
+
+| Scenario | One-sided median of run medians (min-max) | General (min-max) | Paired ratio, median of the 6 runs (min-max) | Gain | One-sided faster in pairs (min-max over runs) |
+|---|---|---|---|---|---|
+| straight | 8209 (8165-8273) | 8885 (8857-8976) | 0.922 (0.922-0.925) | 7.8 % | 99 % (98-99) |
+| steerwin | 8074 (7982-8204) | 8722 (8615-8900) | 0.974 (0.973-0.975) | 2.6 % | 89 % (86-90) |
+| wheelie | 8100 (8032-8175) | 8758 (8696-8850) | 0.928 (0.927-0.928) | 7.2 % | 93 % (91-94) |
+| box (bike down) | 7208 (7186-7368) | 7330 (7292-7503) | 0.979 (0.978-0.980) | 2.1 % | 91 % (89-92) |
+
+- Per-class attribution, D1 timers on both worlds, 3 runs (median of runs):
+
+| Scenario | Quantity (us per step unless noted) | One-sided | General | Ratio |
+|---|---|---|---|---|
+| straight | front normal rows | 775.1 | 1178.6 | 0.658 |
+| straight | rear normal rows | 606.6 | 919.5 | 0.660 |
+| straight | front normal rows, ns per row-iteration | 1381.7 | 2100.9 | 0.658 |
+| straight | rear normal rows, ns per row-iteration | 1404.3 | 2128.6 | 0.660 |
+| straight | front tyre physical stage | 1326.9 | 1732.6 | 0.766 |
+| straight | rear tyre physical stage | 1111.7 | 1427.3 | 0.779 |
+| straight | front tyre split stage | 245.3 | 246.7 | 0.994 |
+| straight | rear tyre split stage | 192.9 | 193.8 | 0.995 |
+| straight | hinge physical (unchanged class, noise reference) | 989.2 | 988.5 | 1.001 |
+| straight | profiled core step | 8341.2 | 9085.5 | 0.918 |
+| steerwin | front normal rows | 207.8 | 313.2 | 0.663 |
+| steerwin | rear normal rows | 430.7 | 645.0 | 0.668 |
+| steerwin | front normal rows, ns per row-iteration | 1391.5 | 2097.4 | 0.663 |
+| steerwin | rear normal rows, ns per row-iteration | 1419.4 | 2125.6 | 0.668 |
+| steerwin | front tyre physical stage | 375.4 | 480.4 | 0.781 |
+| steerwin | rear tyre physical stage | 873.1 | 1086.8 | 0.803 |
+| steerwin | front tyre split stage | 82.5 | 82.0 | 1.006 |
+| steerwin | rear tyre split stage | 146.5 | 146.8 | 0.998 |
+| steerwin | hinge physical (unchanged class, noise reference) | 1004.8 | 1000.4 | 1.004 |
+| steerwin | profiled core step | 8620.1 | 8922.8 | 0.966 |
+| wheelie | front normal rows | 561.5 | 854.9 | 0.657 |
+| wheelie | rear normal rows | 587.0 | 887.2 | 0.662 |
+| wheelie | front normal rows, ns per row-iteration | 1373.9 | 2091.7 | 0.657 |
+| wheelie | rear normal rows, ns per row-iteration | 1393.9 | 2107.0 | 0.662 |
+| wheelie | front tyre physical stage | 956.4 | 1249.7 | 0.765 |
+| wheelie | rear tyre physical stage | 1049.1 | 1350.2 | 0.777 |
+| wheelie | front tyre split stage | 183.9 | 184.7 | 0.996 |
+| wheelie | rear tyre split stage | 188.2 | 188.7 | 0.997 |
+| wheelie | hinge physical (unchanged class, noise reference) | 981.4 | 978.1 | 1.003 |
+| wheelie | profiled core step | 7712.9 | 8305.3 | 0.929 |
+| box (bike down) | front normal rows | 167.3 | 255.0 | 0.656 |
+| box (bike down) | rear normal rows | 330.5 | 492.4 | 0.671 |
+| box (bike down) | front normal rows, ns per row-iteration | 1378.8 | 2101.8 | 0.656 |
+| box (bike down) | rear normal rows, ns per row-iteration | 1455.5 | 2168.6 | 0.671 |
+| box (bike down) | front tyre physical stage | 301.9 | 389.6 | 0.775 |
+| box (bike down) | rear tyre physical stage | 782.7 | 943.8 | 0.829 |
+| box (bike down) | front tyre split stage | 69.6 | 69.7 | 0.999 |
+| box (bike down) | rear tyre split stage | 118.1 | 117.7 | 1.004 |
+| box (bike down) | hinge physical (unchanged class, noise reference) | 983.8 | 982.5 | 1.001 |
+| box (bike down) | profiled core step | 7476.0 | 7711.6 | 0.969 |
+
+- Profiler overhead on the owner's machine (one-sided world, timers on versus off; separate runs, informational): +6.3 % to +7.3 % across the four scenarios.
+
+| Scenario | One-sided world, profiling off (us) | One-sided world, timers on (us) | Timers-on overhead |
+|---|---|---|---|
+| straight | 8209 | 8806 | +7.3 % |
+| steerwin | 8074 | 8583 | +6.3 % |
+| wheelie | 8100 | 8629 | +6.5 % |
+| box (bike down) | 7208 | 7714 | +7.0 % |
+
+- Interactive recordings (phase-profiled, `Scenes/motorcycle_test.tscn`, F4 armed, F9/F10): 3 ordinary-riding and 2 bike-down recordings per tree, base and candidate alternated in time; all ten carry `profiling.enabled = true` and the expected `git_commit` (`ff8fa8d` for the base files, `724eadc` for the candidate files). Per recording the first 120 steps and non-completed or faulted steps are excluded; the table gives the median over recordings of each recording's median (min-max over recordings). The hand-ridden inputs differ between recordings, so the comparison is shown for all steps and for a stratum matched on active tyre rows; the hinge and box-contact classes (not changed) are the noise reference. The values are instrumented step times (profiler overhead included in both trees equally), not frame times.
+
+*Ordinary riding, all steps after the first 120* (base files 3, steps [3080, 2970, 2970]; candidate files 3, steps [3150, 3180, 3210]):
+
+| Quantity (us per step unless noted) | Base median of recording medians (min-max) | Candidate (min-max) | Ratio |
+|---|---|---|---|
+| whole profiled step, median | 10995 (10929-11010) | 10186 (10158-10333) | 0.926 |
+| whole profiled step, p95 | 11805 (11498-11925) | 10844 (10786-11125) | 0.919 |
+| front tyre physical stage | 2151 (2137-2185) | 1689 (1680-1707) | 0.785 |
+| rear tyre physical stage | 1650 (1626-1666) | 1329 (1308-1337) | 0.805 |
+| front normal rows | 1457 (1445-1485) | 994 (987-1003) | 0.682 |
+| rear normal rows | 1037 (1013-1051) | 718 (698-718) | 0.692 |
+| front normal rows, ns per row-iteration | 2480 (2476-2506) | 1684 (1682-1713) | 0.679 |
+| rear normal rows, ns per row-iteration | 2510 (2504-2521) | 1725 (1720-1753) | 0.687 |
+| hinge physical (unchanged class, noise reference) | 1167 (1166-1171) | 1168 (1166-1184) | 1.001 |
+| box-contact physical (unchanged) | 277 (277-279) | 277 (277-282) | 1.000 |
+| active tyre rows, front | 29 (29-29) | 29 (29-29) | 1.000 |
+| active tyre rows, rear | 20 (20-21) | 20 (20-21) | 1.000 |
+
+*Ordinary riding, row-matched stratum (front 28-30 and rear 20-22 active rows)* (base files 3, steps [1088, 795, 786]; candidate files 3, steps [1059, 920, 975]):
+
+| Quantity (us per step unless noted) | Base median of recording medians (min-max) | Candidate (min-max) | Ratio |
+|---|---|---|---|
+| whole profiled step, median | 10936 (10909-10964) | 10162 (10124-10264) | 0.929 |
+| whole profiled step, p95 | 11398 (11290-11508) | 10637 (10492-10975) | 0.933 |
+| front tyre physical stage | 2117 (2110-2120) | 1660 (1656-1679) | 0.784 |
+| rear tyre physical stage | 1667 (1665-1670) | 1334 (1322-1347) | 0.800 |
+| front normal rows | 1431 (1422-1434) | 974 (971-984) | 0.681 |
+| rear normal rows | 1050 (1050-1055) | 720 (712-729) | 0.686 |
+| front normal rows, ns per row-iteration | 2481 (2477-2502) | 1684 (1682-1707) | 0.679 |
+| rear normal rows, ns per row-iteration | 2509 (2500-2514) | 1723 (1718-1743) | 0.687 |
+| hinge physical (unchanged class, noise reference) | 1164 (1161-1165) | 1163 (1163-1177) | 0.999 |
+| box-contact physical (unchanged) | 277 (277-278) | 277 (277-282) | 1.000 |
+| active tyre rows, front | 29 (29-29) | 29 (29-29) | 1.000 |
+| active tyre rows, rear | 21 (21-21) | 21 (21-21) | 1.000 |
+
+*Bike down, front tyre unloaded (0 front rows)* (base files 2, steps [1704, 1674]; candidate files 2, steps [1785, 1725]):
+
+| Quantity (us per step unless noted) | Base median of recording medians (min-max) | Candidate (min-max) | Ratio |
+|---|---|---|---|
+| whole profiled step, median | 8718 (8702-8734) | 8643 (8612-8674) | 0.991 |
+| whole profiled step, p95 | 10142 (9610-10674) | 10016 (9397-10635) | 0.988 |
+| rear tyre physical stage | 994 (991-996) | 858 (854-863) | 0.864 |
+| rear normal rows | 466 (464-468) | 328 (325-331) | 0.704 |
+| rear normal rows, ns per row-iteration | 2586 (2572-2600) | 1819 (1806-1833) | 0.704 |
+| hinge physical (unchanged class, noise reference) | 1166 (1162-1170) | 1176 (1171-1182) | 1.009 |
+| box-contact physical (unchanged) | 1618 (1613-1624) | 1626 (1621-1631) | 1.005 |
+| active tyre rows, rear | 9 (9-9) | 9 (9-9) | 1.000 |
+
+- In the bike-down recordings the front tyre has no active rows (0), the rear tyre has 9, and the box-contact class costs about 1,620 us per step (base 1,618, candidate 1,626): this recording state does reach the D2 high-box proxy (`box_contact.physical_us > 1000`), which the headless `box` scenario did not.
+- Reading: on the owner's machine the one-sided update lowers the cost of a normal row from about 2,480-2,510 to 1,684-1,725 ns per row-iteration in ordinary riding (-31 to -32 %; the cost per row-iteration is higher than in the agent sandbox because the debug build and the profiler are slower there), the tyre physical stage by 20-22 % and the profiled step by about 7.4 % (the p95 by 8.1 %); the uninstrumented in-process A/B gives 7.2-7.8 % in the two scenarios with both tyres loaded and 2.1-2.6 % where the tyre rows are few. With the front tyre unloaded and the bike down, the whole profiled step improves by only 0.9 %: the 9 remaining rear rows save about 140 us, while the box contacts (about 1,620 us) and the hinges dominate. The unchanged hinge and box-contact classes differ by at most 0.9 % between trees (noise reference).
+- NOT DONE: frame time and FPS (not measured); a front-unloaded (wheelie) interactive recording (not recorded; the headless `wheelie` scenario covers it); more than three riding recordings per tree.
+
+**Decision.** Retained on this evidence: the row-level cost reduction is large and repeatable, the whole-step improvement exceeds the (small, in-process) spread in all four scenarios with the one-sided build faster in 71-96 % of all pairs, no scenario regressed, and the trajectories are bit-identical. The owner-machine results (digest identical in 7 of 7 scenarios, A/B ratios 0.922-0.979 with the one-sided build faster in 89-99 % of pairs, interactive riding -7.4 % of the profiled step, normal rows -31 to -32 % per row-iteration) agree with the agent-sandbox direction and are much tighter. Acceptance and merge remain the owner's decision.
+
+**Revised understanding.** The normal rows are the largest single block of the tyre stage; removing the exact-zero ground terms removes more than a third of their cost, but the whole step gains less because the rest of the step (aggregate, tangential response, hinges, box contacts, integration) is unchanged. In the bike-down state the box-contact class (about 1,620 us of about 8,700 us) is larger than everything the tyre normal rows cost (about 330 us), which is why that state gains almost nothing here. Box-contact rows have the same ground structure (`BoxGroundContact`, plain `ConstraintRow`); extending the optimization to them is a separate change (not attempted).
+
+### 13.1 Follow-up correction after the PR #39 review (Finding 1: finite omitted ground-side Jacobians)
+
+**Status:** implemented and validated by the implementing agent (headless sandbox); not accepted; the owner-machine results above were measured on the version BEFORE this correction and were not repeated.
+
+**Defect.** The guard established that body A is inert but not that the ground-side Jacobians omitted by `solve_one_sided()` are finite. `0 * inf` and `0 * NaN` are NaN, so with a non-finite ground-side Jacobian the general update produces a numerical fault that the one-sided update (which never evaluates those terms) hides. Mechanism: in `_update_rows()` the row Jacobian `angular_a = -(r_a x n)` with `r_a = sample position - body_a.position` is built in float32; a FINITE state can overflow it (wheel at +2e38 m and ground at -2e38 m on the x axis gives `angular_a = (0.04, NaN, -inf)`, with every position and velocity finite). `prepare()` then computes a NaN `K`, so `effective_mass` is set to 0 by the `denominator > min_denominator` test in both paths; the general `solve()` then gets `cdot = NaN` and faults, whereas the one-sided update ran silently with a dead row. Warm starting on: the unchanged warm start writes NaN into the ground's angular velocity (`0 * NaN`), which makes the ground ineligible from the next step on, so the optimized support reported the fault one step late; warm starting off: not reported in the first step. (Reproduced on the PR head `10c3358` before the fix.)
+
+**Fix (tyre normal rows only).** `_ground_inert` is now assigned at the end of `_update_rows()` (cleared at its start, so any early return selects the general path) as `_ground_is_inert() and _omitted_a_terms_finite()`; `_omitted_a_terms_finite()` checks `linear_a`, `angular_a` and `velocity_angular_a` of every active row. It runs once per `prepare()` after the Jacobians exist; section 13.2 adds the checks that run per row iteration and per iteration (finite operands do not make the omitted products finite). A non-finite omitted Jacobian runs the unchanged general update; nothing is sanitised, clamped or skipped. The general solver, `ConstraintRow`, the split path and every other constraint are untouched; the frozen references are unchanged.
+
+**Tests** (`Tests/test_tire_one_sided_ground_row.gd`, tests `g1`-`g6`): finite inert rows stay on the one-sided path, including 1e30 m separations (large but finite Jacobians are not excluded); the check covers each of the three omitted vectors and NaN, +inf and -inf on the first and last row; the overflow state is finite everywhere and rejects the one-sided path while the ground itself is still inert; the observable fault outcome (step aborted, the same fault message, identical state after the abort, three consecutive steps) equals the frozen general implementation with warm starting on and off; defect injection: a guard that ignores the omitted Jacobians (the pre-correction behaviour) lets the step succeed where the general implementation faults, and the comparison detects it, with the real guard as control; and the complement: with finite Jacobians neither implementation faults and they stay bytewise equal for 120 steps with warm starting on and off. Run against the pre-correction simulator code, the fault-outcome test (`g4`) and the real-guard control of `g5` fail.
+
+**Validation (agent-run, Godot 4.7.stable.official.5b4e0cb0f, Linux x86_64, headless, 1-vCPU sandbox).** Full suite on the PR head before the change and with the correction: no failures, no skipped tests (recorded totals: `PROJECT_STATE.md`). Whole-motorcycle digest against `ff8fa8d`: identical in 7 of 7 scenarios (same chains as before the correction; fault run `aborted=2`). Fast-path regression measurement (in-process A/B, profiling off, 6 runs per scenario, trajectories identical in all 24 runs): paired ratio median before / after the correction 0.9173 / 0.9155 (straight), 0.9731 / 0.9743 (steerwin), 0.9247 / 0.9224 (wheelie), 0.9770 / 0.9762 (bike down); the differences (-0.0022 to +0.0011) are inside the run-to-run spread, so no impact of the once-per-step check on the fast path was measurable and no new performance claim is made.
+
+### 13.2 Second correction after the PR #39 review (finite operands whose product overflows) and its performance cost
+
+**Status:** implemented and validated by the implementing agent (headless sandbox); not accepted; the owner-machine results of section 13 were measured on the version before the corrections and were not repeated.
+
+**Defect.** Section 13.1 made the omitted ground-side Jacobians finite, but the omitted general operation is `ground.inverse_inertia_world * (angular_a * delta)`: `angular_a * delta` is a float32 product that overflows although both operands are finite, and the ground's zero inverse inertia then turns the infinity into `0 * inf = NaN`. The next row reads it (`velocity_angular_a . ground.angular_velocity` in `cdot`), the wheel velocity becomes NaN and the step faults. The one-sided update omits all of this and completed the step silently. `max_impulse` is `INF`, so `delta` has no static bound and a check made once in `prepare()` cannot establish safety. Reproduction on the PR head `a89e907` (warm starting off; ground at x = -1.5e38 m and wheel at +1.5e38 m, so `angular_a` has a finite component of 3.0e38; wheel falling at 0.798, 5 and 20 m/s): the frozen general implementation aborts the step ("non-finite or invalid linear velocity ... after the constraint solve"), the PR head completes it.
+
+**Fix (tyre normal rows only).**
+- `VelocityJacobianRow.solve_one_sided()` computes the final `delta` (after the bound clamp) first and returns `false`, changing nothing, unless `delta * delta < one_sided_max_delta_squared`. A NaN or infinite `delta` fails the test. The bound is `one_sided_delta_limit_squared(angular_a)`: with `m = max(1, max|angular_a_i|)` the limit is `FLT_MAX (1 - 2^-20) / m`, set per row in every `prepare()` for a step that selected the one-sided path (a non-finite `angular_a` or a row without a bound accepts nothing).
+- Why it covers every omitted A-side operation for an accepted row iteration: the ground's inverse mass and inverse inertia are exactly zero and its velocities exactly zero (checked in `prepare()` and at the start of every iteration), so the two A dot products of `cdot` are `finite * 0` sums, which are exact zeros for finite Jacobians. The linear update is `linear_a * (0 * delta)`: for a finite `delta` the scalar is exactly 0 and `linear_a * 0` is 0 for a finite `linear_a`, so it needs no magnitude bound. The angular update is the only one that can overflow: the float64 `delta` is narrowed to float32 and each product is rounded, each with relative error at most 2^-24, so under the bound every `|angular_a_i| |delta|` rounds to less than `FLT_MAX` (the margin 2^-20 is derived from those roundings, not tuned); the zero matrix then sees a finite vector. The bound is sufficient, not necessary: it can refuse a row whose product would not overflow, which only selects the general update.
+- Fallback: on the first refusal the refused row and every later row of the iteration, and every later iteration of the step, run the unchanged general `solve()` in registration order (`_ground_inert` is cleared for the rest of the step). Returning to the one-sided update after one refused row would skip the NaN that the general update just wrote into the ground.
+- `_ground_at_rest()`: at the start of every one-sided iteration the ground's linear and angular velocity must still be exactly zero (a NaN or infinity compares unequal). This is a second mechanism found in this round: the ground body is shared (front patch, rear patch, box contacts), and the unchanged warm start or another constraint's general update can write NaN into it after `prepare()` has selected the one-sided path. A single re-check at the end of the own `prepare()` (the first idea) would not see another constraint that runs later; the per-iteration test also runs after the warm start and before the first row solve, so it covers the warm-start route.
+- Not changed: the general solver, `ConstraintRow`, the split path, other constraints, the frozen references, any parameter. Nothing is sanitised, clamped or skipped; rejected alternatives: a finite `max_impulse` (a physics change that would also allow a once-per-prepare bound), a magnitude threshold without a derivation, and a prepare-time check only.
+
+**Tests** (`Tests/test_tire_one_sided_ground_row.gd`, `h1`-`h8`; the earlier row and guard tests were adapted: rows receive their bound, refusals are followed by the general solve, and the guard mutants also disable the second defence so that they still isolate the defect they target): `h1` the omitted product overflows for finite operands, the linear product never does, no overflowing row is accepted, every refused row changed nothing; `h2` fault message, step abort, rollback of every body and the complete state equal the frozen general implementation at 0.798, 5 and 20 m/s with warm starting off and on; `h3` mutants (PR head behaviour, bound ignoring the Jacobian magnitude, one-row fallback) complete the step silently where the frozen implementation faults, with the real support as control; `h4` the bound at 0, 0.5 and 0.999999 of the limit is accepted and bytewise equal to the frozen solve, at 1.000001, 2 and 1e30 of it refused without any state change, NaN or infinite `delta`, a missing bound and a non-finite `angular_a` refused; `h5` warm-start route: a constructed state (rows created by one real step, then a finite carried impulse of 1.2 N s per row, bodies moved to 1.5e38 m apart, wheel velocity matching the carried impulses so that no `delta` exceeds the bound) in which every warm-start product overflows; after the warm start the eligibility flag is still set, the ground test clears it at the first iteration, the outcome equals the frozen implementation, and the variant without the ground test completes the step silently (the bound alone does not see it); `h6` a constraint registered before the support writes NaN into the shared ground during an armed iteration: the real support and the frozen one fault identically, the variant without the ground test does not; `h7` hard landings with bottomed samples stay on the one-sided path on every step and bytewise equal to the frozen support; `h8` the PR head behaviour differs observably from the frozen implementation on the constructed input. Reproduction on the unmodified PR head (probe run in a pristine worktree): the frozen implementation faults and the PR head completes the step at all three speeds.
+
+**Validation (agent-run, Godot 4.7.stable.official.5b4e0cb0f, Linux x86_64, headless, 1-vCPU sandbox).** Results (suite totals, digest): `PROJECT_STATE.md`. Digest against `ff8fa8d`: identical in 7 of 7 scenarios.
+
+**Performance cost (agent-run; in-process interleaved A/B, `Tools/d3_ab_benchmark.gd`, profiling off, 6 runs per scenario and tree alternating the order, trajectories identical in every run; the PR head `a89e907` and the corrected tree measured in the same session).** Whole-step paired ratio median (one-sided / general; gain = 1 - ratio), PR head to corrected: straight 0.915 to 0.929 (gain 8.5 % to 7.1 %), wheelie 0.927 to 0.938 (7.3 % to 6.2 %), steerwin 0.971 to 0.976 (2.9 % to 2.4 %), bike down (`box`) 0.975 to 0.983 (2.5 % to 1.7 %); the one-sided build is faster in 64-91 % of pairs of the corrected tree (70-94 % at the PR head). Per row-iteration (profiling on, 4 runs, straight): the one-sided update goes from about 703 / 708 ns (front / rear) to about 767 / 769 ns, about +65 ns; the general update is unchanged (about 1,135 / 1,138 ns at the PR head, 1,122 / 1,126 ns corrected, within run-to-run noise); the profiled paired ratio is 0.923 at the PR head and 0.937 corrected. The cost comes from the delta test of every row iteration (a property read, a multiplication, a comparison and the returned flag) and the ground test of every iteration; they were not measured separately. This is not negligible: the correction removes roughly 15-20 % of the measured gain of D3-2 in every scenario, and a gain remains in all four. The per-run ratios of the two trees are separated for wheelie and bike down and overlap slightly for straight and steerwin (run ranges 0.910-0.922 against 0.920-0.935, and 0.965-0.980 against 0.975-0.982), so the direction is consistent but the size of the difference for those two is uncertain by about a percentage point.
+
+**Remaining uncertainty and limits.**
+- The overflow scenario needs positions of about 1e38 m; it is a robustness case, not an operating regime. Ordinary landings never leave the one-sided path (`h7`).
+- Other constraints on the shared ground (box contacts) still use the general update; their own overflow behaviour was not changed or newly tested beyond `h6`, which uses a probe constraint.
+- The ground test compares with zero, so a `-0.0` written into the ground mid-step would not be noticed. The code base never writes one (adding `-0` to `+0` gives `+0`), and `prepare()` still requires strict `+0`.
+- The owner-machine benchmark and recordings of section 13 predate both corrections and were not repeated; the figures above are from a 1-vCPU sandbox.

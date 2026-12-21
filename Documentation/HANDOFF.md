@@ -1,41 +1,44 @@
 # Handoff
 
 **Authoritative for:** the last assignment's delivery-time snapshot — what the last agent was assigned, did, verified, left open, and what the next agent should do, **as observed at delivery**. It is replaced, not appended, by the next assignment.
-**Belongs elsewhere:** full project state and limitations → `PROJECT_STATE.md`; roadmap and milestone status → `PHASE_PLAN.md`; the candidate's measured outcome → `PROFILE_ANALYSIS_D2.md` §12. Do not duplicate them; reference them.
+**Belongs elsewhere:** full project state and limitations → `PROJECT_STATE.md`; roadmap and milestone status → `PHASE_PLAN.md`; the candidate's measured outcome and the correction details → `PROFILE_ANALYSIS_D2.md` §13, §13.1 and §13.2. Do not duplicate them; reference them.
 **Update when:** a new assignment is completed or interrupted. Replace this file; never append history (Git is the history).
 Labels: **VERIFIED** (confirmed by inspection/execution), **REPORTED** (stated by an earlier agent or the user, not re-confirmed), **UNVERIFIED** (not checked).
 
 ## 1. Assignment
-M2.5.4 Stage D3-1 — skip inactive hinge rows (`PROFILE_ANALYSIS_D2.md` §6.1, §7). Stage D3 is in progress; D3-1 is delivered for owner review and is **not accepted**. D3-2 to D3-5, Stage E and M2.5.4 as a whole are not done.
+Second follow-up to PR #39 (M2.5.4 Stage D3-2, one-sided static-ground update of the tyre normal rows): (A) preserve the general solver's numerical-fault behaviour when a finite ground-side Jacobian multiplied by a finite solver impulse overflows; (B) remove the duplicated test totals from `TESTING.md`. The owner chose to keep the overflow-safe fallback and its performance cost (no finite `max_impulse`, no weakening of equivalence, no revert) and asked for verification of the angular and linear omitted products, of the warm-start route, and for an accurate record of the cost. No new optimisation candidate. D3-2 remains delivered for owner review and is **not accepted**; D3-3 to D3-5, Stage E and M2.5.4 are pending.
 
 ## 2. Git observation at delivery
-Base `e539099cc59b099d09a14a15940907053131205f` (merge of PR #37 in `main`); branch `m2/d3-1-skip-inactive-hinge-rows`; one local commit (hash in the delivery manifest). Nothing pushed, no PR, no review, nothing merged.
+Observed with `git branch --show-current`, `git log` and `git status` in the agent's clone: branch `m2/d3-2-one-sided-ground-row`; starting head (the actual PR #39 head, parent of this assignment's commit) `a89e90780c4afb4d6ab8e8bb04ee1ac8c9b0f4e2`, working tree clean before the work. One local commit was created on top of it (hash, parent, patch, ZIP, manifest and checksum names are in the delivery report and manifest). Nothing pushed, no PR, no review, nothing merged. VERIFIED. The previous session's uncommitted changes were not available (a different sandbox); the work was redone from the PR head.
 
-## 3. Implemented (agent-run, VERIFIED)
-- Hinge visits only active rows (`hinge_joint_constraint.gd`); everything else in `Simulation/` unchanged.
-- Frozen reference hinge and `Tests/test_hinge_active_rows.gd` (15 tests, 1,072 checks), byte-exact, defect injection included.
-- Tools: `Tools/d3_digest_harness.gd`, `Tools/d3_benchmark.gd`. Procedures in `TESTING.md` (Stage D3 validation).
-- Docs updated: `PROFILE_ANALYSIS_D2.md` §12, `PHASE_PLAN.md`, `PROJECT_STATE.md`, `TESTING.md`, this file.
+## 3. Finding A: resolved (VERIFIED, agent-run)
+- Reproduced on the PR head (warm starting off; ground at x = -1.5e38 m, wheel at +1.5e38 m, finite `angular_a` up to 3.0e38; wheel falling at 0.798, 5 and 20 m/s): the frozen general implementation aborts the step with a numerical fault, the PR head completes it.
+- Cause: `ground.inverse_inertia_world * (angular_a * delta)`; the float32 product overflows with finite operands and the zero matrix makes NaN of it. `max_impulse` is `INF`, so only the per-row `delta` can be bounded.
+- Fix (`velocity_jacobian_row.gd`, `tire_patch_normal_support.gd`): `solve_one_sided()` returns `false` without changing anything unless `delta^2 < (FLT_MAX (1 - 2^-20) / max(1, max|angular_a|))^2` (per row, set once per `prepare()`); the refused row and the rest of the step run the general `solve()`. The omitted LINEAR product `linear_a * (0 * delta)` cannot overflow for finite operands, so it needs no bound; the A-side `cdot` terms are exact zeros while the ground is at rest. Derivation and margins: `PROFILE_ANALYSIS_D2.md` section 13.2.
+- Additional mechanism found in this round (not in the owner's description): the ground is shared (both patches, box contacts), so the warm start or another constraint can poison it after `prepare()`. `_ground_at_rest()` therefore re-verifies exact-zero ground velocities at the start of every one-sided iteration; it also covers the warm-start route (no separate post-warm-start check exists in the code). Its cost is part of the figures below.
+- Tests `h1`-`h8` in `Tests/test_tire_one_sided_ground_row.gd` (details: section 13.2); earlier row and mutant tests were adapted (rows receive a bound, refusals fall back to `solve()`, guard mutants also disable the new defences). The regression was run against the unmodified PR head in a pristine worktree: the frozen implementation faults, the PR head does not.
 
-## 4. Agent-run automated tests (Godot 4.7.stable.official.5b4e0cb0f, Linux x86_64, headless, 1 vCPU sandbox)
-- Base `e539099`: 843 passed, 0 failed, 0 skipped, 22,938 checks (exit 0, ~240 s).
-- With D3-1: 858 passed, 0 failed, 0 skipped, 24,010 checks (exit 0, ~200 s).
-- Whole-trajectory digest, base vs candidate: identical in 7/7 scenarios (ride, wheelie, idle, pid, hardsteer, random, injected fault).
-- Documented deviations (not observed in a finite step): sign of exact-zero velocity components (0/24 byte differences measured); NaN in skipped rows before an aborted step.
+## 4. Finding B: resolved
+`TESTING.md`: recorded suite totals removed from the D3 validation table and text (reader is referred to `PROJECT_STATE.md`); D3-1 (`e539099`, `Tests/test_hinge_active_rows.gd`) and D3-2 (`ff8fa8d`, `Tests/test_tire_one_sided_ground_row.gd`) references unchanged and kept apart; the D3-2 coverage entry describes the new tests without counts. Per-file test counts of unrelated older entries remain (out of scope).
 
-## 5. Benchmarks
-Agent-run, headless, 1-vCPU sandbox (NOT owner-machine validation): 6 paired repetitions, interleaved, four synthetic scenarios: whole-step median ratio 0.935-0.960 (optimized faster in 5-6 of 6 pairs); hinge physical time about 30 % lower.
+## 5. Validation (agent-run; Godot 4.7.stable.official.5b4e0cb0f, Linux x86_64, headless, 1 vCPU)
+- Full suite, PR head `a89e907` (pristine worktree): `godot --headless --path . --script res://Tests/run_tests.gd -- --report=<file>` exit 0, 884 passed, 0 failed, 0 skipped, 24,477 checks.
+- Full suite, corrected tree (same command): exit 0, 892 passed, 0 failed, 0 skipped, 25,054 checks. The focused file ran through a scratch single-file runner (not committed). The engine prints "Pages in use at exit" lines at shutdown; they are not test results.
+- Digest: `godot --headless --path <tree> --script <harness> -- --scenario=<ride|wheelie|idle|pid|hardsteer|random|fault>` with the same harness on `ff8fa8d` and the corrected tree: identical chains in 7 of 7 scenarios (fault `aborted=2` in both).
+- A/B (`Tools/d3_ab_benchmark.gd`, 6 runs per scenario and tree, interleaved in one session, profiling off; 4 profiled runs per tree on `straight`): section 6.
+- Not executed: owner-machine benchmark and recordings, interactive riding, frame time/FPS, any run on Windows. The earlier agent's reported 889/24,647 and its measurements are not reused.
 
-REPORTED by the owner (not run by the agent; raw output files supplied by the owner and analysed by the agent), AMD Ryzen 5 2600, Windows 10 Pro, Godot 4.7.2.stable.official.ed1daf0bf, headless, fixed-step time only: digest harness IDENTICAL, base versus candidate, in 7 of 7 scenarios; 6 paired repetitions: whole-step median ratio 0.946 (straight), 0.950 (steerwin), 0.953 (wheelie), 0.938 (box), optimized faster in 6 of 6 pairs in every scenario, identical trajectories (`final_z` equal in all 24 pairs); hinge physical time about 30 % lower. Tables: `PROFILE_ANALYSIS_D2.md` §12. Retained on that evidence.
+## 6. Performance trade-off (accurate statement, VERIFIED agent-run, sandbox)
+The correction costs part of the D3-2 gain: whole-step gain PR head to corrected straight 8.5 % to 7.1 %, wheelie 7.3 % to 6.2 %, steerwin 2.9 % to 2.4 %, bike down 2.5 % to 1.7 %; the one-sided update costs about +65 ns per row-iteration (about 703 / 708 ns to 767 / 769 ns, front / rear; the earlier agent reported about +90 ns), the general path is unchanged. About 15-20 % of the gain is lost; a gain remains in every scenario. For straight and steerwin the run ranges of the two trees overlap slightly. This is not negligible and the full original gain does not remain.
 
-## 6. Measured but rejected / not attempted
-Rejected: none. Not attempted: D3-2, D3-3, D3-4, D3-5, Stage E.
+## 7. Limitations and remaining uncertainty
+- The overflow scenarios need positions of about 1e38 m (robustness case, not an operating regime); the warm-start test builds its state analytically from valid values (documented in the test).
+- The bound is sufficient, not necessary: a refused row may be one whose product would not overflow (selects the general update, which is identical in result).
+- The ground test compares with zero (a hypothetical write of `-0.0` mid-step would not be seen; none exists in the code base).
+- Box-contact rows and any other constraint on the ground keep the general update; their overflow behaviour is untouched.
+- The cost of the per-row bound and of the per-iteration ground test were not measured separately.
+- `PHASE_PLAN.md` was not changed (status unchanged: D3-2 delivered for owner review, not accepted; Stage E pending). Its wording "a follow-up commit" predates this second correction.
+- Owner-machine benchmark and recordings predate both corrections.
 
-## 7. Limitations of the evidence
-- Scenarios are synthetic, not the D2 recording populations; the bike-down run did not reach the D2 proxy `box_contact.physical_us > 1000`; no real riding workload.
-- The sandbox spread is large (single runs 0.81-1.21 of base); the owner-machine spread is small (about 1-3 %), so the owner-machine gain of about 5 % is the better estimate.
-- Interactive (riding) validation and the D2 riding-population comparison have not been done; frame time and FPS were not measured.
-- The helper `run_one.gd` (single-file test runner) is not committed.
-
-## 8. Outstanding owner actions
-Optionally record an interactive riding session with the candidate, then review and merge or reject D3-1. (The benchmark and digest runs on the target machine have been reported by the owner.) The next candidate's session starts only after that.
+## 8. Next action
+Owner: review this commit on PR #39 (apply with `git am` on `a89e907`), optionally repeat the digest, the A/B and the recordings on the corrected code on the target machine (`TESTING.md`, Stage D3 validation), then accept or reject D3-2. The next candidate starts only after that.
