@@ -36,9 +36,15 @@ const SKIP_VARS: Array = ["_ground_inert", "profiler", "body_a", "body_b"]
 
 # --- Defect mutants ---------------------------------------------------------------------------------------------------------------
 
+## The three guard mutants below also disable the per-iteration ground-at-rest test: it is a second, independent defence that would catch a moving
+## ground by itself, and these tests are about the prepare-time guard.
+
 ## Defect: the guard is bypassed (the one-sided path is used for any ground).
 class AlwaysOneSidedSupport extends "res://Simulation/Motorcycle/tire_patch_normal_support.gd":
 	func _ground_is_inert() -> bool:
+		return true
+
+	func _ground_at_rest() -> bool:
 		return true
 
 
@@ -53,22 +59,90 @@ class StaleGuardSupport extends "res://Simulation/Motorcycle/tire_patch_normal_s
 			mut_value = super()
 		return mut_value
 
+	func _ground_at_rest() -> bool:
+		return true
+
 
 ## Defect: the guard ignores the velocities (only the labels are checked: "static").
 class LabelOnlyGuardSupport extends "res://Simulation/Motorcycle/tire_patch_normal_support.gd":
 	func _ground_is_inert() -> bool:
 		return body_a.inverse_mass == 0.0
 
+	func _ground_at_rest() -> bool:
+		return true
 
-## Defect (the review finding on PR #39): the guard checks only that the ground is inert and ignores whether the omitted ground-side Jacobians are finite.
+
+## Defect (the first review finding on PR #39, state before the correction): the guard checks only that the ground is inert and ignores whether the
+## omitted ground-side Jacobians are finite. The later defences (the delta bound and the ground-at-rest test) are disabled too, because they would catch it.
 class InertOnlyGuardSupport extends "res://Simulation/Motorcycle/tire_patch_normal_support.gd":
 	func _omitted_a_terms_finite() -> bool:
 		return true
 
+	func _set_one_sided_limits() -> void:
+		for row in rows:
+			row.one_sided_max_delta_squared = INF
+
+	func _ground_at_rest() -> bool:
+		return true
+
+
+## Defect (the second review finding on PR #39: the behaviour of the PR head a89e907): finite omitted Jacobians are checked once per prepare(), but nothing
+## bounds delta, so a finite impulse whose product with a finite ground-side Jacobian overflows is not seen, and the ground is never re-verified.
+class PrHeadSupport extends "res://Simulation/Motorcycle/tire_patch_normal_support.gd":
+	func _set_one_sided_limits() -> void:
+		for row in rows:
+			row.one_sided_max_delta_squared = INF
+
+	func _ground_at_rest() -> bool:
+		return true
+
+
+## Defect: the delta bound is kept but the ground velocities are not re-verified at the start of each iteration (a warm start or another constraint
+## that poisons the shared ground after prepare() is not seen).
+class NoGroundCheckSupport extends "res://Simulation/Motorcycle/tire_patch_normal_support.gd":
+	func _ground_at_rest() -> bool:
+		return true
+
+
+## Defect: a refused row falls back for that row only; the next row returns to the one-sided update (which never reads the ground velocity that the
+## general update just wrote NaN into). The ground-at-rest test is disabled too: at the next iteration it would send the whole step to the general
+## path by itself, and this mutant isolates the within-iteration fallback rule.
+class OneRowFallbackSupport extends "res://Simulation/Motorcycle/tire_patch_normal_support.gd":
+	func _ground_at_rest() -> bool:
+		return true
+
+	func _solve_normal_rows() -> void:
+		if _ground_inert:
+			for row in rows:
+				if not row.solve_one_sided():
+					row.solve()
+			return
+		super()
+
+
+## Defect: the delta bound ignores the magnitude of the Jacobian (only the float32 range of delta itself is bounded).
+class JacobianBlindLimitSupport extends "res://Simulation/Motorcycle/tire_patch_normal_support.gd":
+	func _set_one_sided_limits() -> void:
+		for row in rows:
+			var limit: float = VelocityJacobianRow.FLOAT32_MAX * (1.0 - VelocityJacobianRow.ONE_SIDED_MARGIN)
+			row.one_sided_max_delta_squared = limit * limit
+
+
+## Test constraint: writes NaN into the shared ground's angular velocity in the first solver iteration of an armed step (what another constraint's
+## general update does with an overflowing product). SimWorld does not validate the velocity of a static body, so only the later reads can fault.
+class GroundPoisoner extends "res://Simulation/Solver/sim_constraint.gd":
+	var victim = null
+	var armed: bool = false
+
+	func solve_iteration() -> void:
+		if armed:
+			armed = false
+			victim.angular_velocity = Vector3(NAN, NAN, NAN)
+
 
 ## Row defects: solve_one_sided() measuring the wrench Jacobian instead of the velocity-side one; and one that drops the bound clamp.
 class WrenchInCdotRow extends "res://Simulation/Solver/velocity_jacobian_row.gd":
-	func solve_one_sided() -> void:
+	func solve_one_sided() -> bool:
 		var bb: SimRigidBody = body_b
 		var cdot: float = linear_b.dot(bb.linear_velocity) + angular_b.dot(bb.angular_velocity)
 		var delta: float = -effective_mass * (cdot + bias + softness * accumulated_impulse)
@@ -77,16 +151,18 @@ class WrenchInCdotRow extends "res://Simulation/Solver/velocity_jacobian_row.gd"
 		accumulated_impulse = new_total
 		bb.linear_velocity += linear_b * (bb.inverse_mass * delta)
 		bb.angular_velocity += bb.inverse_inertia_world * (angular_b * delta)
+		return true
 
 
 class NoClampRow extends "res://Simulation/Solver/velocity_jacobian_row.gd":
-	func solve_one_sided() -> void:
+	func solve_one_sided() -> bool:
 		var bb: SimRigidBody = body_b
 		var cdot: float = linear_b.dot(bb.linear_velocity) + velocity_angular_b.dot(bb.angular_velocity)
 		var delta: float = -effective_mass * (cdot + bias + softness * accumulated_impulse)
 		accumulated_impulse = accumulated_impulse + delta
 		bb.linear_velocity += linear_b * (bb.inverse_mass * delta)
 		bb.angular_velocity += bb.inverse_inertia_world * (angular_b * delta)
+		return true
 
 
 ## Test constraint: writes NaN into the wheel velocity during the first iteration of an armed step (a fault INSIDE the solve).
@@ -106,7 +182,7 @@ func geo() -> TireGeometry:
 	return TireGeometry.new(W, RHO)
 
 
-## One wheel on the static ground plane. opts: height, yaw, camber, velocity, omega, spin, no_tire, dmax, ground_velocity, ground_omega.
+## One wheel on the static ground plane. opts: height, yaw, camber, velocity, omega, spin, no_tire, dmax, ground_velocity, ground_omega, ground_position, wheel_position, poisoner.
 func _rig(script, opts: Dictionary = {}) -> Dictionary:
 	var q: Quaternion = Quaternion(Vector3.UP, opts.get("yaw", 0.0)) * Quaternion(Vector3(0.0, 0.0, 1.0), opts.get("camber", 0.0))
 	var w: SimWorld = make_world(Vector3(0.0, -9.81, 0.0))
@@ -131,8 +207,13 @@ func _rig(script, opts: Dictionary = {}) -> Dictionary:
 	support.plane_normal = Vector3.UP
 	var errors: PackedStringArray = support.validate()
 	check(errors.is_empty(), "fixture support is valid (%s)" % "; ".join(errors))
+	var poisoner = null
+	if opts.get("poisoner", false):
+		poisoner = GroundPoisoner.new(ground, wheel)  # registered BEFORE the support, so it runs first in every iteration
+		poisoner.victim = ground
+		w.add_constraint(poisoner)
 	w.add_constraint(support)
-	return {"world": w, "ground": ground, "wheel": wheel, "support": support}
+	return {"world": w, "ground": ground, "wheel": wheel, "support": support, "poisoner": poisoner}
 
 
 func _ser(v, out: Array, depth: int) -> void:
@@ -317,6 +398,8 @@ func _row_case(script_row, seed: int, kind: String, bounds: String, special: Str
 		row.accumulated_impulse = acc
 		row.min_impulse = 0.0
 		row.max_impulse = max_imp
+		if copy == 0:
+			row.one_sided_max_delta_squared = VelocityJacobianRow.one_sided_delta_limit_squared(row.angular_a)  # as TirePatchNormalSupport does in prepare()
 		rows.append(row)
 	out["rows"] = rows
 	out["bodies"] = bodies
@@ -331,9 +414,10 @@ func rng_inertia(seed: int) -> Vector3:
 	return Vector3(0.2 + 0.01 * float(seed % 5), 0.3, 0.25 + 0.02 * float(seed % 3))
 
 
-## Steps `n` solves: the optimised row calls `method`, the frozen reference its general solve(). Returns {bytes_equal, numeric_equal,
-## only_zero_sign, b_equal (row fields and body B, values equal or both NaN), ground_ok (ground velocities bytewise equal, or - non-finite inputs only -
-## the frozen row wrote NaN into the ground velocity while the one-sided row left it at exactly 0)}.
+## Steps `n` solves: the optimised row calls `method`, the frozen reference its general solve(). For "solve_one_sided" the live row is driven as the
+## support drives it: a refusal (false, nothing changed) is followed by the general solve() of the same row (counted in `refused`). Returns {bytes_equal,
+## numeric_equal, only_zero_sign, b_equal (row fields and body B, values equal or both NaN), ground_ok (ground velocities equal, NaN matching NaN),
+## refused}.
 func _row_compare(script_row, seed: int, kind: String, bounds: String, method: String, n: int = 6, special: String = "") -> Dictionary:
 	var c: Dictionary = _row_case(script_row, seed, kind, bounds, special)
 	var live = c.rows[0]
@@ -342,9 +426,14 @@ func _row_compare(script_row, seed: int, kind: String, bounds: String, method: S
 	var lb = c.bodies[0][1]
 	var ra = c.bodies[1][0]
 	var rb = c.bodies[1][1]
-	var res: Dictionary = {"bytes_equal": true, "numeric_equal": true, "only_zero_sign": true, "b_equal": true, "ground_ok": true}
+	var res: Dictionary = {"bytes_equal": true, "numeric_equal": true, "only_zero_sign": true, "b_equal": true, "ground_ok": true, "refused": 0}
 	for i in n:
-		live.call(method)
+		if method == "solve_one_sided":
+			if not live.solve_one_sided():
+				res.refused += 1
+				live.solve()
+		else:
+			live.call(method)
 		ref.solve()
 		if _row_bytes(live, la, lb) != _row_bytes(ref, ra, rb):
 			res.bytes_equal = false
@@ -356,7 +445,7 @@ func _row_compare(script_row, seed: int, kind: String, bounds: String, method: S
 			var is_ground: bool = k >= 12
 			if is_nan(x) or is_nan(y):
 				if is_ground:
-					if not (is_nan(y) and x == 0.0):
+					if not (is_nan(x) and is_nan(y)):
 						res.ground_ok = false
 				elif is_nan(x) != is_nan(y):
 					res.b_equal = false
@@ -385,9 +474,11 @@ func test_a1_one_sided_row_equals_the_frozen_row_for_an_inert_ground_bytewise() 
 	var byte_equal: int = 0
 	var numeric_equal: int = 0
 	var zero_sign_only: int = 0
+	var refused: int = 0
 	for bounds in ["free", "bottoming", "closed"]:
 		for seed in 40:
 			var r: Dictionary = _row_compare(VelocityJacobianRow, 1000 + seed, "inert", bounds, "solve_one_sided")
+			refused += r.refused
 			cases += 1
 			if r.bytes_equal:
 				byte_equal += 1
@@ -395,6 +486,7 @@ func test_a1_one_sided_row_equals_the_frozen_row_for_an_inert_ground_bytewise() 
 				numeric_equal += 1
 			if r.only_zero_sign:
 				zero_sign_only += 1
+	check(refused == 0, "ordinary rows are never refused: every solve ran on the one-sided path (%d refusals)" % refused)
 	check(numeric_equal == cases, "numeric equality in all %d cases (got %d)" % [cases, numeric_equal])
 	check(zero_sign_only == cases, "every difference is the sign of an exact zero (%d of %d)" % [zero_sign_only, cases])
 	check(byte_equal == cases, "byte-level equality in all %d cases (got %d)" % [cases, byte_equal])
@@ -436,16 +528,18 @@ func test_a3_general_update_is_unchanged_for_every_ground_kind() -> void:
 
 
 func test_a4_non_finite_and_overflow_inputs_match_the_frozen_row() -> void:
-	# Non-finite inputs: the row fields and body B equal the frozen row's (NaN where it gives NaN). Documented difference (fault path only, like D3-1):
-	# the general update also writes NaN into the GROUND's velocity (0 * NaN), the one-sided update leaves it at 0; the step is aborted in both and
-	# SimWorld restores every body (test_e1). Finite overflow: bytewise identical, ground included.
+	# Non-finite and overflowing inputs: a NaN or infinite delta fails the delta bound, solve_one_sided() refuses WITHOUT changing anything and the general
+	# solve() of the same row runs (as in TirePatchNormalSupport), so the row, body B and the GROUND (the general update writes NaN into it through
+	# 0 * NaN) equal the frozen row bytewise. Before the PR #39 overflow correction the one-sided update left the ground at 0 here (documented difference).
 	for special in ["nan", "inf", "overflow"]:
 		for bounds in ["free", "bottoming"]:
 			var b_ok: bool = true
 			var ground_ok: bool = true
 			var bytes_all: bool = true
+			var refused: int = 0
 			for seed in 10:
 				var r: Dictionary = _row_compare(VelocityJacobianRow, 4000 + seed, "inert", bounds, "solve_one_sided", 4, special)
+				refused += r.refused
 				if not r.b_equal:
 					b_ok = false
 				if not r.ground_ok:
@@ -453,10 +547,13 @@ func test_a4_non_finite_and_overflow_inputs_match_the_frozen_row() -> void:
 				if not r.bytes_equal:
 					bytes_all = false
 			check(b_ok, "%s inputs (%s bounds): row fields and body B identical to the frozen row" % [special, bounds])
-			check(ground_ok, "%s inputs (%s bounds): the ground velocity is equal, or the frozen row's NaN against an untouched 0" % [special, bounds])
-			if special == "overflow":
-				check(bytes_all, "overflow inputs (%s bounds): bytewise identical" % bounds)
-			print("D3-2 non-finite case %s/%s: bytes equal in all seeds: %s" % [special, bounds, bytes_all])
+			check(ground_ok, "%s inputs (%s bounds): the ground velocity equals the frozen row's (NaN matching NaN)" % [special, bounds])
+			check(bytes_all, "%s inputs (%s bounds): bytewise identical to the frozen row, ground included" % [special, bounds])
+			if special != "overflow":
+				check(refused > 0, "%s inputs (%s bounds): the delta bound refused rows (%d of 40 solves), the fallback ran" % [special, bounds, refused])
+			else:
+				check(refused == 0, "overflow inputs (%s bounds): the bound clamp keeps delta finite and small, so nothing is refused (%d)" % [bounds, refused])
+			print("D3-2 non-finite case %s/%s: bytes equal in all seeds: %s, refusals %d" % [special, bounds, bytes_all, refused])
 
 
 func test_a5_one_sided_update_on_a_moving_ground_differs_which_is_why_the_guard_exists() -> void:
@@ -800,3 +897,320 @@ func test_g6_a_finite_ground_side_jacobian_does_not_fault_and_matches_the_frozen
 		var opts: Dictionary = {"height": R - 0.014, "velocity": Vector3(0.0, 0.0, -2.0), "spin": 6.45}
 		var c: Dictionary = _run_pair("finite Jacobians, warm starting %s" % ("on" if warm else "off"), opts, 120, TirePatchNormalSupport, RefSupport, before)
 		check(c.steps == 120 and c.one_sided_steps == c.row_steps and c.row_steps > 100, "no fault, one-sided path on every contact step (%d of %d)" % [c.one_sided_steps, c.row_steps])
+
+
+# --- Finite operands whose product overflows (second review finding on PR #39) ----------------------------------------------------------
+#
+# The omitted ground-side update of the general solve() contains `ground.inverse_inertia_world * (angular_a * delta)`. `angular_a * delta` is a float32
+# product; it overflows although both operands are finite, and the ground's ZERO inverse inertia then turns the infinity into NaN (0 * inf), which the
+# next row reads (the cdot of a row includes `velocity_angular_a . ground.angular_velocity`) and which then makes the wheel velocity NaN: a numerical
+# fault. The one-sided update omits all of it. max_impulse is INF, so delta has no static upper bound: the check has to be made per row iteration.
+#
+# Constructed numerical conditions (every input value is finite and valid; nothing is edited by hand except where a test says so): the ground at x = -1.5e38 m
+# and the wheel at x = +1.5e38 m, so that `sample position - ground position` is 3.0e38 m, finite but within a factor 1.13 of the float32 maximum
+# 3.4028e38. For the upright wheel on the +Y plane, angular_a = -(r_a x n) = (r_z, 0, -r_x): its largest component is 3.0e38, finite. A row impulse above
+# FLT_MAX / 3.0e38 = 1.134 N s makes `angular_a * delta` overflow, which an ordinary wheel falling at 0.8 m/s onto the patch demands of its first rows.
+# Warm starting is switched off where the physical solve is to be isolated (the warm start performs the same product, see h5).
+
+const FLOAT32_MAX_LITERAL: float = 3.4028234663852886e38  # written out here: the test does not read the bound's constant
+
+
+func _overflow_opts(speed: float) -> Dictionary:
+	return {"height": 0.30, "ground_position": Vector3(-1.5e38, 0.0, 0.0), "wheel_position": Vector3(1.5e38, 0.30, 0.0), "velocity": Vector3(0.0, -speed, 0.0)}
+
+
+## The delta that solve() / solve_one_sided() of a row on an inert ground would apply NOW (final delta after the bound clamp; B-side operands only).
+func _one_sided_delta(row) -> float:
+	var bb = row.body_b
+	var cdot: float = row.linear_b.dot(bb.linear_velocity) + row.velocity_angular_b.dot(bb.angular_velocity)
+	var delta: float = -row.effective_mass * (cdot + row.bias + row.softness * row.accumulated_impulse)
+	return clampf(row.accumulated_impulse + delta, row.min_impulse, row.max_impulse) - row.accumulated_impulse
+
+
+func _bodies_bytes(rig: Dictionary) -> PackedByteArray:
+	var f: Array = []
+	for body in [rig.ground, rig.wheel]:
+		f.append([body.position, body.orientation, body.linear_velocity, body.angular_velocity, body.split_linear_velocity, body.split_angular_velocity])
+	return var_to_bytes(f)
+
+
+func test_h1_the_omitted_product_overflows_although_every_operand_is_finite_and_the_bound_is_sound() -> void:
+	for speed in [1.5, 5.0, 20.0]:
+		var tag: String = "wheel speed %s m/s" % speed
+		var rig: Dictionary = _rig(TirePatchNormalSupport, _overflow_opts(speed))
+		rig.world.config.warm_starting = false
+		check(_all_finite_state(rig), "%s: premise: the whole input state is finite" % tag)
+		var s = rig.support
+		s.prepare(DT, rig.world.config)
+		check(s.rows.size() > 0, "%s: the patch has rows (%d)" % [tag, s.rows.size()])
+		check(s._ground_is_inert() and s._omitted_a_terms_finite() and s._ground_inert, "%s: the PR #39 head's eligibility (inert ground, finite omitted Jacobians) selects the one-sided path" % tag)
+		var amax: float = 0.0
+		var finite_rows: int = 0
+		for row in s.rows:
+			if row.linear_a.is_finite() and row.angular_a.is_finite() and row.velocity_angular_a.is_finite():
+				finite_rows += 1
+			amax = maxf(amax, maxf(absf(row.angular_a.x), absf(row.angular_a.z)))
+		check(finite_rows == s.rows.size(), "%s: every omitted ground-side Jacobian is finite (%d of %d rows)" % [tag, finite_rows, s.rows.size()])
+		check(amax > 2.9e38 and amax < FLOAT32_MAX_LITERAL, "%s: the largest angular_a component is finite and close to the float32 maximum (%s)" % [tag, amax])
+		var accepted: int = 0
+		var refused: int = 0
+		var overflowing: int = 0
+		var unsound: int = 0
+		var linear_overflow: int = 0
+		var applied_not_finite: int = 0
+		for row in s.rows:
+			var delta: float = _one_sided_delta(row)
+			check(is_finite(delta) and delta >= 0.0, "%s: the impulse of the row is finite and non-negative (%s)" % [tag, delta])
+			var product: Vector3 = row.angular_a * delta
+			var overflows: bool = not product.is_finite()
+			if overflows:
+				overflowing += 1
+				if (s.body_a.inverse_inertia_world * product).is_finite():
+					applied_not_finite += 0  # (kept for symmetry: the general update's ground update is non-finite for every overflowing product)
+				else:
+					applied_not_finite += 1
+			if not (row.linear_a * (s.body_a.inverse_mass * delta)).is_finite():
+				linear_overflow += 1
+			var ok: bool = row.solve_one_sided()
+			if ok:
+				accepted += 1
+				if overflows:
+					unsound += 1
+			else:
+				refused += 1
+		check(overflowing > 0, "%s: premise: the float32 product angular_a * delta overflows for %d rows although both operands are finite" % [tag, overflowing])
+		check(applied_not_finite == overflowing, "%s: the general update's ground velocity change is then non-finite (0 * inf) for all %d overflowing rows" % [tag, overflowing])
+		check(linear_overflow == 0, "%s: the omitted LINEAR product linear_a * (inverse_mass * delta) never overflows (0 * delta = 0)" % tag)
+		check(unsound == 0, "%s: soundness: no row whose product overflows is accepted by the delta bound (%d)" % [tag, unsound])
+		check(refused >= overflowing, "%s: every overflowing row was refused (%d refused, %d overflowing)" % [tag, refused, overflowing])
+		print("D3-2 h1 %s: %d rows, %d accepted, %d refused, %d overflowing" % [tag, s.rows.size(), accepted, refused, overflowing])
+
+
+func test_h2_overflow_fault_abort_and_rollback_match_the_frozen_general_implementation() -> void:
+	for speed in [0.798, 5.0, 20.0]:
+		for warm in [false, true]:
+			var tag: String = "wheel speed %s m/s, warm starting %s" % [speed, "on" if warm else "off"]
+			var live: Dictionary = _rig(TirePatchNormalSupport, _overflow_opts(speed))
+			var ref: Dictionary = _rig(RefSupport, _overflow_opts(speed))
+			check(_all_finite_state(live) and _all_finite_state(ref), "%s: premise: finite input state" % tag)
+			live.world.config.warm_starting = warm
+			ref.world.config.warm_starting = warm
+			var before: PackedByteArray = _bodies_bytes(live)
+			check(before == _bodies_bytes(ref), "%s: identical initial states" % tag)
+			for step in 3:
+				var o_live: Dictionary = _step_outcome(live)
+				var o_ref: Dictionary = _step_outcome(ref)
+				check(not o_ref.ok and o_ref.fault != "", "%s, attempt %d: the frozen general implementation aborts the step with a numerical fault" % [tag, step])
+				check(not o_live.ok, "%s, attempt %d: the optimized implementation aborts it too" % [tag, step])
+				check(o_live.fault == o_ref.fault, "%s, attempt %d: the same fault is reported (%s)" % [tag, step, o_live.fault.substr(0, 110)])
+				check(_bodies_bytes(live) == before and _bodies_bytes(ref) == before, "%s, attempt %d: every body is restored to its pre-step state (rollback)" % [tag, step])
+				var d: String = _first_difference(_digest(live), _digest(ref))
+				check(d == "", "%s, attempt %d: identical complete state after the abort (%s)" % [tag, step, d])
+				check(live.world.step() == ref.world.step(), "%s, attempt %d: a further step is refused by both until the fault is cleared" % [tag, step])
+				live.world.clear_numerical_fault()
+				ref.world.clear_numerical_fault()
+			check(not live.support._ground_inert, "%s: the general path was selected for the rest of the step" % tag)
+
+
+func test_h3_defect_injection_each_protective_mechanism_is_needed() -> void:
+	# (1) PR #39 head behaviour: finite-Jacobian check only. (2) a bound that ignores the Jacobian's magnitude. (3) a one-row fallback. Each hides a fault that
+	# the frozen general implementation reports; the real support reports it (control).
+	for speed in [0.798, 5.0]:
+		var tag: String = "wheel speed %s m/s" % speed
+		var outcomes: Dictionary = {}
+		for pair in [["real", TirePatchNormalSupport], ["frozen", RefSupport], ["PR head", PrHeadSupport], ["blind bound", JacobianBlindLimitSupport], ["one-row fallback", OneRowFallbackSupport]]:
+			var rig: Dictionary = _rig(pair[1], _overflow_opts(speed))
+			rig.world.config.warm_starting = false
+			outcomes[pair[0]] = _step_outcome(rig)
+		check(not outcomes["frozen"].ok, "%s: the frozen general implementation faults" % tag)
+		check(not outcomes["real"].ok and outcomes["real"].fault == outcomes["frozen"].fault, "%s: control: the real support reports the same fault" % tag)
+		check(outcomes["PR head"].ok, "DEFECT INJECTION: %s: the PR #39 head behaviour (no bound on delta) completes the step silently where the general implementation faults" % tag)
+		check(outcomes["blind bound"].ok, "DEFECT INJECTION: %s: a bound that ignores the magnitude of angular_a completes the step silently" % tag)
+		if speed < 1.0:
+			check(outcomes["one-row fallback"].ok, "DEFECT INJECTION: %s: falling back for the refused row only completes the step silently (only one row exceeds the bound)" % tag)
+
+
+func _bound_row(a: Vector3, delta: float) -> Dictionary:
+	# A bare row on an inert ground whose delta is exactly `delta` (effective mass 1, no softness, wheel at rest, bias = -delta, bounds [0, INF)).
+	var rows: Array = []
+	var bodies: Array = []
+	for copy in 2:
+		var ground: SimRigidBody = make_static(Vector3.ZERO)
+		var wheel: SimRigidBody = make_body(15.0, MotorcycleConfig.wheel_inertia(15.0, R, 0.75 * R, W), Vector3(0.0, 0.3, 0.0), Quaternion(Vector3.UP, 0.4))
+		var row = (VelocityJacobianRow if copy == 0 else RefRow).new(ground, wheel)
+		row.linear_a = Vector3.DOWN
+		row.angular_a = a
+		row.velocity_angular_a = a
+		row.linear_b = Vector3.UP
+		row.angular_b = Vector3(0.1, 0.2, 0.3)
+		row.velocity_angular_b = Vector3(0.1, 0.2, 0.3)
+		row.effective_mass = 1.0
+		row.softness = 0.0
+		row.bias = -delta
+		row.min_impulse = 0.0
+		row.max_impulse = INF
+		if copy == 0:
+			row.one_sided_max_delta_squared = VelocityJacobianRow.one_sided_delta_limit_squared(a)
+		rows.append(row)
+		bodies.append([ground, wheel])
+	return {"live": rows[0], "ref": rows[1], "live_bodies": bodies[0], "ref_bodies": bodies[1]}
+
+
+func test_h4_the_derived_bound_accepts_below_refuses_above_and_refuses_without_side_effects() -> void:
+	var margin: float = 1.0 / 1048576.0
+	for a in [Vector3(0.5, 0.25, -0.1), Vector3(1.0, 0.0, 0.0), Vector3(3.0e38, 0.0, -2.0e38), Vector3(0.0, -7.0e10, 1.0e10), Vector3(1.0e-30, 0.0, 0.0), Vector3(-3.4e38, 3.4e38, 0.0)]:
+		var m: float = maxf(1.0, maxf(absf(a.x), maxf(absf(a.y), absf(a.z))))
+		var limit: float = sqrt(VelocityJacobianRow.one_sided_delta_limit_squared(a))
+		var tag: String = "angular_a = %s" % a
+		check(limit > 0.0 and limit * m <= FLOAT32_MAX_LITERAL * (1.0 - margin) * (1.0 + 1.0e-12), "%s: the bound is FLT_MAX (1 - 2^-20) / max(1, max|a|) (limit %s)" % [tag, limit])
+		for frac in [0.0, 0.5, 0.999999]:
+			var c: Dictionary = _bound_row(a, limit * frac)
+			var product: Vector3 = a * (limit * frac)
+			var accepted: bool = c.live.solve_one_sided()
+			c.ref.solve()
+			check(product.is_finite(), "%s, %s of the bound: the omitted product is finite" % [tag, frac])
+			check(accepted, "%s, %s of the bound: the row is solved on the one-sided path" % [tag, frac])
+			check(_row_bytes(c.live, c.live_bodies[0], c.live_bodies[1]) == _row_bytes(c.ref, c.ref_bodies[0], c.ref_bodies[1]), "%s, %s of the bound: bytewise equal to the frozen general solve" % [tag, frac])
+		for frac in [1.000001, 2.0, 1.0e30]:
+			var c: Dictionary = _bound_row(a, limit * frac)
+			var before: PackedByteArray = _row_bytes(c.live, c.live_bodies[0], c.live_bodies[1])
+			check(not c.live.solve_one_sided(), "%s, %s of the bound: the row is refused" % [tag, frac])
+			check(_row_bytes(c.live, c.live_bodies[0], c.live_bodies[1]) == before, "%s, %s of the bound: a refusal changes nothing (row and both bodies)" % [tag, frac])
+			c.live.solve()  # the general update of the same row, as the support runs it
+			c.ref.solve()
+			check(_row_bytes(c.live, c.live_bodies[0], c.live_bodies[1]) == _row_bytes(c.ref, c.ref_bodies[0], c.ref_bodies[1]), "%s, %s of the bound: refusal followed by the general solve equals the frozen solve" % [tag, frac])
+			if frac == 2.0:
+				check(not (a * (limit * frac)).is_finite(), "%s: twice the bound really overflows the omitted product (the refusal is justified)" % tag)
+		for bad in [NAN, INF]:
+			var c: Dictionary = _bound_row(a, 1.0)
+			c.live.bias = -bad if is_inf(bad) else bad
+			var before: PackedByteArray = _row_bytes(c.live, c.live_bodies[0], c.live_bodies[1])
+			check(not c.live.solve_one_sided(), "%s: a %s delta is refused" % [tag, bad])
+			check(_row_bytes(c.live, c.live_bodies[0], c.live_bodies[1]) == before, "%s: and nothing changed" % tag)
+	# A row that never received a bound, and a non-finite angular_a, accept nothing (not even a zero delta).
+	var unset: Dictionary = _bound_row(Vector3(1.0, 2.0, 3.0), 0.25)
+	unset.live.one_sided_max_delta_squared = 0.0
+	check(not unset.live.solve_one_sided(), "a row without a bound is never solved one-sided")
+	check(VelocityJacobianRow.new(make_static(), make_static()).one_sided_max_delta_squared == 0.0, "the default bound is 0")
+	for bad_a in [Vector3(NAN, 0.0, 0.0), Vector3(0.0, INF, 0.0), Vector3(0.0, 0.0, -INF)]:
+		check(VelocityJacobianRow.one_sided_delta_limit_squared(bad_a) == 0.0, "a non-finite angular_a (%s) has no bound" % bad_a)
+		var c: Dictionary = _bound_row(Vector3.ONE, 0.0)
+		c.live.one_sided_max_delta_squared = VelocityJacobianRow.one_sided_delta_limit_squared(bad_a)
+		check(not c.live.solve_one_sided(), "%s: refused even for a zero delta" % bad_a)
+
+
+## Warm-start route. The warm start (unchanged, general) performs `angular_a * carried_impulse` too. State of this test, constructed from valid values: one real
+## step with the wheel resting on the ground at x = 0 creates the rows; every row then carries a finite impulse of 1.2 N s (non-negative, inside its bounds); the
+## bodies are moved to x = -1.5e38 / +1.5e38 (the Jacobian becomes large but finite); the wheel moves down at 0.72 m/s = sum of the carried impulses / mass, so
+## that after the warm start every row's delta of the physical solve is small (no row is refused by the delta bound: only the ground test can notice).
+const WARM_CARRIED: float = 1.2
+const WARM_SPEED: float = 0.72
+
+
+func _warm_overflow_rig(script) -> Dictionary:
+	var rig: Dictionary = _rig(script, {"height": 0.30})
+	rig.world.config.warm_starting = true
+	check(rig.world.step(), "the settling step succeeds")
+	for row in rig.support.rows:
+		row.accumulated_impulse = WARM_CARRIED
+	rig.ground.position = Vector3(-1.5e38, 0.0, 0.0)
+	rig.wheel.position = Vector3(1.5e38, rig.wheel.position.y, rig.wheel.position.z)
+	rig.wheel.linear_velocity = Vector3(0.0, -WARM_SPEED, 0.0)
+	rig.wheel.angular_velocity = Vector3.ZERO
+	return rig
+
+
+func test_h5_warm_start_overflow_is_caught_after_the_warm_start_and_matches_the_frozen_implementation() -> void:
+	# Premises on a rig that is only prepared.
+	var probe: Dictionary = _warm_overflow_rig(TirePatchNormalSupport)
+	check(_all_finite_state(probe), "premise: the constructed state is finite")
+	var s = probe.support
+	s.prepare(DT, probe.world.config)
+	check(s.rows.size() > 0, "the rows exist (%d)" % s.rows.size())
+	var finite_a: int = 0
+	var overflowing: int = 0
+	for row in s.rows:
+		if row.angular_a.is_finite() and row.linear_a.is_finite() and row.velocity_angular_a.is_finite():
+			finite_a += 1
+		if is_finite(row.accumulated_impulse) and row.accumulated_impulse > 0.0 and not (row.angular_a * row.accumulated_impulse).is_finite():
+			overflowing += 1
+	check(finite_a == s.rows.size(), "premise: every ground-side Jacobian is finite (%d of %d)" % [finite_a, s.rows.size()])
+	check(overflowing == s.rows.size(), "premise: every warm-start product angular_a * carried impulse overflows although both are finite (%d of %d)" % [overflowing, s.rows.size()])
+	check(not s.body_a.angular_velocity.is_finite(), "the unchanged warm start wrote the non-finite value into the ground's angular velocity")
+	check(s._ground_inert, "the eligibility flag was set at the end of the row update, before the warm start (so the flag alone cannot see this)")
+	s._solve_normal_rows()
+	check(not s._ground_inert, "the ground test at the start of the first iteration (after the warm start) abandons the one-sided update")
+	# Observable outcome against the frozen implementation, the PR head, and the variant without the ground test.
+	var out: Dictionary = {}
+	var rigs: Dictionary = {}
+	for pair in [["real", TirePatchNormalSupport], ["frozen", RefSupport], ["PR head", PrHeadSupport], ["no ground test", NoGroundCheckSupport]]:
+		var rig: Dictionary = _warm_overflow_rig(pair[1])
+		rigs[pair[0]] = rig
+		out[pair[0]] = _step_outcome(rig)
+	check(not out["frozen"].ok and out["frozen"].fault != "", "the frozen general implementation aborts the step with a numerical fault")
+	check(not out["real"].ok and out["real"].fault == out["frozen"].fault, "the real support aborts it with the same fault")
+	check(_first_difference(_digest(rigs["real"]), _digest(rigs["frozen"])) == "", "identical complete state after the abort")
+	check(out["PR head"].ok, "DEFECT INJECTION: the PR #39 head behaviour completes the step silently")
+	check(out["no ground test"].ok, "DEFECT INJECTION: with the delta bound but without the ground test the step completes silently (no row exceeds the bound, so only the ground test sees the warm-start overflow)")
+	# Recovery: after the fault is cleared and the carried state discarded, both continue identically.
+	for key in ["real", "frozen"]:
+		rigs[key].world.clear_numerical_fault()
+		rigs[key].wheel.linear_velocity = Vector3.ZERO
+	check(rigs["real"].world.step() == rigs["frozen"].world.step(), "the first step after the fault behaves the same in both implementations")
+	# Control: the same construction with a carried impulse whose product is finite stays on the optimized path, bit-identical to the frozen one.
+	var ordinary_live: Dictionary = _rig(TirePatchNormalSupport, {"height": 0.30})
+	var ordinary_ref: Dictionary = _rig(RefSupport, {"height": 0.30})
+	for step in 30:
+		check(ordinary_live.world.step() and ordinary_ref.world.step(), "control step %d" % step)
+		check(ordinary_live.support._ground_inert, "control step %d: the one-sided path stayed selected through the whole step (warm start on)" % step)
+		check(_first_difference(_digest(ordinary_live), _digest(ordinary_ref)) == "", "control step %d: identical to the frozen support" % step)
+
+
+func test_h6_the_shared_ground_poisoned_by_another_constraint_is_noticed_at_the_next_iteration() -> void:
+	# A constraint registered BEFORE the support writes NaN into the shared ground's angular velocity in the first iteration of an armed step, as the general update of
+	# another contact on the same ground (the other wheel's patch, a box contact) does when its own product overflows. The static ground is not validated by SimWorld,
+	# so only the later reads can fault: the frozen support's rows read it (cdot), the one-sided update would not.
+	var opts: Dictionary = {"height": R - 0.012, "velocity": Vector3(0.0, 0.0, -2.0), "spin": 6.0, "poisoner": true}
+	var rigs: Dictionary = {}
+	var out: Dictionary = {}
+	for pair in [["real", TirePatchNormalSupport], ["frozen", RefSupport], ["no ground test", NoGroundCheckSupport], ["PR head", PrHeadSupport]]:
+		var rig: Dictionary = _rig(pair[1], opts)
+		rigs[pair[0]] = rig
+		for step in 5:
+			check(rig.world.step(), "%s: warm-up step %d" % [pair[0], step])
+		rig.poisoner.armed = true
+		out[pair[0]] = _step_outcome(rig)
+	check(not out["frozen"].ok and out["frozen"].fault != "", "the frozen general implementation faults (its rows read the poisoned ground velocity)")
+	check(not out["real"].ok and out["real"].fault == out["frozen"].fault, "the real support faults with the same message")
+	check(_first_difference(_digest(rigs["real"]), _digest(rigs["frozen"])) == "", "identical complete state after the abort")
+	check(out["no ground test"].ok and out["PR head"].ok, "DEFECT INJECTION: without the per-iteration ground test the step completes silently (no delta is near the bound, no row is refused)")
+	for key in ["real", "frozen"]:
+		rigs[key].world.clear_numerical_fault()
+	for step in 20:
+		check(rigs["real"].world.step() and rigs["frozen"].world.step(), "recovery step %d" % step)
+		check(_first_difference(_digest(rigs["real"]), _digest(rigs["frozen"])) == "", "recovery step %d: identical" % step)
+
+
+func test_h7_ordinary_finite_cases_never_leave_the_one_sided_path() -> void:
+	# Hard landings, large spin, bottomed samples, warm starting on and off: no row is refused and no ground test fails (the flag is cleared by either), and
+	# the trajectory stays bytewise equal to the frozen support.
+	for warm in [true, false]:
+		var before: Callable = func(_step: int, rig: Dictionary) -> void:
+			rig.world.config.warm_starting = warm
+		var opts: Dictionary = {"height": R + 0.02, "velocity": Vector3(0.0, -25.0, -3.0), "spin": 9.0}
+		var c: Dictionary = _run_pair("hard landing, warm starting %s" % ("on" if warm else "off"), opts, 150, TirePatchNormalSupport, RefSupport, before)
+		check(c.row_steps > 100 and c.bottomed_steps > 0, "the landing really loads and bottoms the patch (%d row steps, %d bottomed)" % [c.row_steps, c.bottomed_steps])
+		check(c.one_sided_steps == c.row_steps and c.general_steps == 0, "every contact step stayed on the one-sided path (%d of %d)" % [c.one_sided_steps, c.row_steps])
+
+
+func test_h8_the_pr_head_behaviour_differs_from_the_frozen_support_on_the_constructed_input() -> void:
+	# The discrepancy that this correction closes, in one comparison run over the identical input: frozen and PR head under identical conditions.
+	var opts: Dictionary = _overflow_opts(5.0)
+	var head: Dictionary = _rig(PrHeadSupport, opts)
+	var ref: Dictionary = _rig(RefSupport, opts)
+	head.world.config.warm_starting = false
+	ref.world.config.warm_starting = false
+	var o_head: Dictionary = _step_outcome(head)
+	var o_ref: Dictionary = _step_outcome(ref)
+	check(o_head.ok and not o_ref.ok, "PR head: step completes (%s); frozen general implementation: numerical fault (%s)" % [o_head.ok, o_ref.fault.substr(0, 80)])
+	check(_first_difference(_digest(head), _digest(ref)) != "", "the observable state after the step differs between the PR head behaviour and the frozen implementation")

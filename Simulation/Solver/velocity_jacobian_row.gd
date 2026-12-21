@@ -92,20 +92,55 @@ func solve_split() -> void:
 	bb.split_angular_velocity += bb.inverse_inertia_world * (velocity_angular_b * delta)
 
 
+## Largest float32 value (Godot's Vector3 components are float32).
+const FLOAT32_MAX: float = 3.4028234663852886e38
+## Relative safety margin of the one-sided bound: 2^-20. The float64 impulse is narrowed to float32 inside `Vector3 * float` and the product is
+## rounded to float32; each rounding is at most 2^-24 relative, so a margin of 2^-20 keeps every accepted product strictly below FLOAT32_MAX.
+const ONE_SIDED_MARGIN: float = 1.0 / 1048576.0
+
+## M2.5.4 Stage D3-2 (PR #39 overflow correction): the square of the largest |delta| for which solve_one_sided() may skip the A-side update of a row
+## with this impulse-side A Jacobian. Set by the owner (TirePatchNormalSupport) in every prepare() for a row whose omitted Jacobians are finite.
+## The default 0 accepts nothing, so a row that never received a bound always takes the general solve().
+var one_sided_max_delta_squared: float = 0.0
+
+
+## The derived bound. The only omitted A-side operation that can overflow is `angular_a * delta` (the A inverse inertia is exactly zero, so an
+## infinite component becomes 0 * inf = NaN afterwards). With m = max(1, max |angular_a_i|) and |delta| < FLOAT32_MAX (1 - 2^-20) / m, the narrowed
+## delta is below FLOAT32_MAX and every |angular_a_i| |delta| rounds to less than FLOAT32_MAX, so the product is finite. The linear term is
+## `linear_a * (0 * delta)` = `linear_a * 0` = 0 for a finite linear_a and a finite delta (no magnitude bound needed). The bound is returned squared so
+## that the per-iteration test is one multiplication and one comparison. A non-finite angular_a has no bound (returns 0: nothing is accepted).
+static func one_sided_delta_limit_squared(p_angular_a: Vector3) -> float:
+	if not p_angular_a.is_finite():
+		return 0.0
+	var m: float = maxf(1.0, maxf(absf(p_angular_a.x), maxf(absf(p_angular_a.y), absf(p_angular_a.z))))
+	var limit: float = FLOAT32_MAX * (1.0 - ONE_SIDED_MARGIN) / m
+	return limit * limit
+
+
 ## M2.5.4 Stage D3-2: solve() for a row whose body A is INERT (zero inverse mass, zero world inverse inertia, exactly zero linear and angular
 ## velocity), so that every A-side term of solve() is an exact zero: the two A dot products of cdot are +-0 and the two A velocity updates add
 ## +-0 (an inverse mass of 0 times delta, and a zero Basis times a vector). This method omits those terms and keeps every B-side expression, its
 ## operands and its operand order, the bound clamp, the accumulated impulse update and the separation between velocity_angular_b (measured)
 ## and angular_b (the wrench that is applied) exactly as in solve(). Values equal solve()'s except possibly the SIGN of an exact zero (a
-## sum ((+-0) + B1) + B2 equals B1 + B2 in value). It must NEVER be called for a body A that has not been verified inert: the caller owns the guard
-## (TirePatchNormalSupport._ground_inert: the ground is inert AND linear_a, angular_a and velocity_angular_a are finite, evaluated in every prepare(); a non-finite
-## omitted Jacobian must run the general solve(), whose 0 * inf = NaN is a numerical fault the omission would hide). Not used by any other constraint.
-func solve_one_sided() -> void:
+## sum ((+-0) + B1) + B2 equals B1 + B2 in value).
+##
+## Returns true when the row was solved. Returns false, with NO state changed (neither the row nor a body), when the omitted A-side terms are not
+## provably exact zeros for this delta: `delta * delta < one_sided_max_delta_squared` fails, which includes a NaN or infinite delta. The caller then
+## runs the general solve() for this row (the general update produces the numerical fault the omission would hide). The test is made on the FINAL
+## delta (after the bound clamp), the value solve() multiplies the A Jacobian with.
+##
+## It must NEVER be called for a body A that has not been verified inert: the caller owns that guard (TirePatchNormalSupport: the ground is inert at
+## prepare(), linear_a, angular_a and velocity_angular_a are finite, the bound is set, and the ground velocities are still exactly zero at the start of
+## every iteration). Not used by any other constraint.
+func solve_one_sided() -> bool:
 	var bb: SimRigidBody = body_b
 	var cdot: float = linear_b.dot(bb.linear_velocity) + velocity_angular_b.dot(bb.angular_velocity)
 	var delta: float = -effective_mass * (cdot + bias + softness * accumulated_impulse)
 	var new_total: float = clampf(accumulated_impulse + delta, min_impulse, max_impulse)
 	delta = new_total - accumulated_impulse
+	if not (delta * delta < one_sided_max_delta_squared):
+		return false
 	accumulated_impulse = new_total
 	bb.linear_velocity += linear_b * (bb.inverse_mass * delta)
 	bb.angular_velocity += bb.inverse_inertia_world * (angular_b * delta)
+	return true

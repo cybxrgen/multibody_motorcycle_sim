@@ -729,17 +729,22 @@ func _update_rows(dt: float, config) -> void:
 	# M2.5.4 D3-2: the one-sided update is selected for this step only if the ground is inert AND every ground-side Jacobian it omits is finite.
 	# Evaluated here, once per prepare(), after the Jacobians exist and before the warm start (which adds only exact zeros to an inert ground).
 	_ground_inert = _ground_is_inert() and _omitted_a_terms_finite()
+	if _ground_inert:
+		_set_one_sided_limits()
 
 
-## M2.5.4 Stage D3-2: true when, at the last prepare(), body A (the ground) was verified INERT and every ground-side Jacobian that the one-sided update
-## omits was finite. INERT = zero inverse mass, zero world inverse inertia and linear and angular velocity that are exactly +0.0 in every component (each
-## tested by value, so NaN or any non-zero value fails; a -0.0 component also fails, because the general update would turn it into +0.0 and the one-sided
-## update would not). FINITE = linear_a, angular_a and velocity_angular_a of every active row are finite (0 * inf and 0 * NaN are NaN, so a non-finite
-## ground-side Jacobian makes the general update produce a numerical fault that the one-sided update, which never evaluates those terms, would hide: the
-## row would silently run with effective mass 0). Only then are the normal rows solved with VelocityJacobianRow.solve_one_sided(). The label "static" alone is
-## NOT trusted: a static body with a non-zero velocity, or any dynamic body, takes the general two-body update, and a non-finite omitted Jacobian takes the
-## general update unchanged (nothing is sanitised, clamped or skipped). Evaluated at the end of _update_rows() in every prepare(), once per step (the
-## Jacobians and the ground state are frozen for the step), never per iteration. False before the first prepare() and after any step without rows.
+## M2.5.4 Stage D3-2: true while the one-sided update is selected. Set at the end of every prepare() (once per step) when body A (the ground) was verified
+## INERT and every ground-side Jacobian that the one-sided update omits was finite; cleared for the REST OF THE STEP the moment the one-sided update
+## cannot be proven equal to the general one (see _solve_normal_rows()). INERT = zero inverse mass, zero world inverse inertia and linear and angular
+## velocity that are exactly +0.0 in every component (each tested by value, so NaN or any non-zero value fails; a -0.0 component also fails, because the
+## general update would turn it into +0.0 and the one-sided update would not). FINITE = linear_a, angular_a and velocity_angular_a of every active row are
+## finite (0 * inf and 0 * NaN are NaN, so a non-finite ground-side Jacobian makes the general update produce a numerical fault that the one-sided update,
+## which never evaluates those terms, would hide). Finiteness of the OPERANDS is not enough: `angular_a * delta` can overflow although both are finite, and
+## the ground's zero inverse inertia then turns the infinity into NaN. That is covered per row iteration by the bound on delta (VelocityJacobianRow.
+## one_sided_delta_limit_squared(), set by _set_one_sided_limits()), and the ground velocities are re-verified at the start of every iteration
+## (_ground_at_rest()), because the omitted dot products are exact zeros only while they are exactly zero. The label "static" alone is NOT trusted:
+## a static body with a non-zero velocity, or any dynamic body, takes the general two-body update, and every case that cannot be proven takes the
+## general update unchanged (nothing is sanitised, clamped or skipped). False before the first prepare() and after any step without rows.
 var _ground_inert: bool = false
 
 
@@ -753,6 +758,22 @@ static func _is_positive_zero(v: Vector3) -> bool:
 	return v.x == 0.0 and v.y == 0.0 and v.z == 0.0 and 1.0 / v.x > 0.0 and 1.0 / v.y > 0.0 and 1.0 / v.z > 0.0
 
 
+## Sets the per-row bound of VelocityJacobianRow.solve_one_sided() from the row's impulse-side ground Jacobian (once per prepare(), only for a step that
+## selected the one-sided update; the Jacobians are frozen for the step). A separate method so that the defect-injection tests can replace it.
+func _set_one_sided_limits() -> void:
+	for row in rows:
+		row.one_sided_max_delta_squared = VelocityJacobianRow.one_sided_delta_limit_squared(row.angular_a)
+
+
+## True while both ground velocities are exactly zero. NaN and infinity compare unequal, so any poisoning of the ground by an earlier row of this
+## constraint, another constraint that shares the ground (the other wheel's patch, a box contact) or a warm start fails the test. Writes by a general
+## update add exact zeros to a zero velocity and cannot produce a -0.0 (+0 + -0 = +0), so equality with zero is sufficient here after the strict
+## prepare-time check of _ground_is_inert().
+func _ground_at_rest() -> bool:
+	var a: SimRigidBody = body_a
+	return a.angular_velocity == Vector3.ZERO and a.linear_velocity == Vector3.ZERO
+
+
 ## True when every ground-side Jacobian omitted by VelocityJacobianRow.solve_one_sided() is finite for every active row (checked on the stored row
 ## vectors, so it stays correct if they are ever built differently).
 func _omitted_a_terms_finite() -> bool:
@@ -762,14 +783,26 @@ func _omitted_a_terms_finite() -> bool:
 	return true
 
 
-## The normal rows of one physical iteration, in registration order: the one-sided update when the ground is verified inert, otherwise the
-## generic SimConstraint loop (every row's solve(), unchanged).
+## The normal rows of one physical iteration, in registration order: the one-sided update while it is provably equal to the general one, otherwise the
+## generic SimConstraint loop (every row's solve(), unchanged). The one-sided update is abandoned for the rest of the step (_ground_inert = false) when
+## (a) the ground velocities are no longer exactly zero at the start of the iteration, or (b) a row refuses its delta (solve_one_sided() returns false
+## without changing anything): that row and every later row of this iteration run the general solve(), in the same order, so the omitted ground-side
+## operations are performed exactly as in the frozen implementation, including their overflow and the NaN that the next row then reads. Returning to the
+## one-sided update after a single refused row would hide that NaN, so the fallback is never undone within a step.
 func _solve_normal_rows() -> void:
 	if _ground_inert:
-		for row in rows:
-			row.solve_one_sided()
-	else:
-		super.solve_iteration()
+		if _ground_at_rest():
+			var general: bool = false
+			for row in rows:
+				if general:
+					row.solve()
+				elif not row.solve_one_sided():
+					general = true
+					_ground_inert = false
+					row.solve()
+			return
+		_ground_inert = false
+	super.solve_iteration()
 
 
 ## Stage C: the tyre's start-of-solve frame (axes, reference speed, spin) is read BEFORE the normal warm start, so the frozen values are those of
