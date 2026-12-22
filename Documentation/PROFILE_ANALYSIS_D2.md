@@ -675,3 +675,40 @@ Per-class attribution (timers on, 3 repetitions, median of runs, microseconds pe
 - Other constraints on the shared ground (box contacts) still use the general update; their own overflow behaviour was not changed or newly tested beyond `h6`, which uses a probe constraint.
 - The ground test compares with zero, so a `-0.0` written into the ground mid-step would not be noticed. The code base never writes one (adding `-0` to `+0` gives `+0`), and `prepare()` still requires strict `+0`.
 - The owner-machine benchmark and recordings of section 13 predate both corrections and were not repeated; the figures above are from a 1-vCPU sandbox.
+
+## 14. Candidate 3 (D3-3): reuse the corner geometry in `BoxGroundContact.prepare()` (outcome)
+
+**Status:** implemented, validated by the implementing agent (headless sandbox), retained on the measured evidence; delivered for owner review, not accepted. Base: `main` `e254796` (PR #39 merged). Owner-machine numbers: none yet.
+
+**Change.** `BoxGroundContact.prepare()` evaluated `corner_geometry()` twice per corner per step for the same pose: once in `refresh()` (re-seating the anchors) and again for the activation test (section 6.3, Candidate 3). The body of `refresh()` is now `_refresh_geometry()`, which returns the geometry it computed; `refresh()` is a thin wrapper with unchanged behaviour and `prepare()` uses the returned geometry for the activation test. Nothing is cached between calls: the dictionary is a local value of one `prepare()`, so a geometry cannot outlive its pose. No other file of `Simulation/` changed. Why it is exact: `refresh()` writes only `refresh_count`, `geometry_valid`, the two local anchors, the local normal and the friction, and none of these is an input of `corner_geometry()` (box, corner index, body B pose, plane point and normal), so the second evaluation returned bit-identical values; the activation expression, the inactive path (rows disabled, carried impulses discarded) and the `refresh_count` semantics (one per `prepare()` with a valid box, none for an invalid box) are unchanged.
+
+**Equivalence evidence (agent-run; results and totals: `PROJECT_STATE.md`).** `Tests/test_box_corner_geometry_reuse.gd` against the frozen contact `Tests/reference_box_ground_contact_d3.gd`, bytewise (no tolerance) on every contact field and row, every warm-start impulse, every body: a counting spy (one evaluation per `prepare()` against two in the reference); a random pose sweep of all corners; height scans across the exact activation threshold at one-float32-ulp resolution for five vertical velocities; invalid and non-finite geometry with recovery; the public `refresh()`; six box trajectories; an injected numerical fault, warm-start toggles, a manual reset and a friction change; the whole motorcycle with all 32 slots replaced by the reference (bike down and hard steering with a fault); defect injection (geometry of the previous step, culling the refresh as rejected in section 6.3, a drifted gap, a lost corner velocity), each detected, each with a passing control. Whole-motorcycle digest (`Tools/d3_digest_harness.gd`, now 8 scenarios: `topple` added, box activity counters added) against `e254796`: identical chains in every scenario, with box corners active in 78 (`wheelie`) to 2,684 (`random`) steps per scenario.
+
+**Measurement (agent-run, in-process interleaved A/B, `Tools/d3_box_ab_benchmark.gd`; Intel Xeon 2.10 GHz, 1 vCPU, Ubuntu 24.04.5, Godot 4.7.stable.official.5b4e0cb0f headless; 1,200 measured pairs per run after 200 warm-up pairs; trajectories identical in every run).**
+
+| Scenario (steps with an active box corner of 1,200) | Whole-step paired ratio, median of 6 runs (range of run medians) | One-sided faster in pairs |
+|---|---|---|
+| straight (0) | 0.9897 (0.9890-0.9984) | 61 % |
+| wheelie (39) | 0.9882 (0.9854-0.9956) | 62 % |
+| steerwin (906) | 0.9879 (0.9868-0.9904) | 62 % |
+| bike down, `box` (953) | 0.9887 (0.9870-0.9943) | 64 % |
+| hard steering, `hardsteer` (1,152) | 0.9903 (0.9866-0.9919) | 61 % |
+
+`box_contact` prepare per step (profile 1, 4 runs per scenario; median of the per-run medians, reference B to candidate A; ratio A/B with the range of the run medians; saving in microseconds per step with its range):
+
+| Population | B to A (us) | Ratio | Saving (us) |
+|---|---|---|---|
+| riding, `straight`, no active corner | 346 to 313 | 0.903 (0.897-0.909) | 32 (27-34) |
+| front unloaded, `wheelie`, all steps | 347 to 309 (rounded) | 0.894 (0.882-0.904) | 36 (32-40) |
+| bike down, all steps | 426 to 392 | 0.915 (0.909-0.918) | 35 (32-38) |
+| bike down, no active corner (about 247 steps/run) | 334 to 297 | 0.899 (0.891-0.903) | 38 (31-39) |
+| bike down, at least one active corner (about 953) | 450 to 414 | 0.918 (0.911-0.927) | 34 (31-43) |
+| bike down, D2 timing proxy `box_contact.physical_us > 1,000` (about 99) | 602 to 550 | 0.932 (0.925-0.937) | 50 (37-54) |
+| hard steering, all steps | 435 to 400 | 0.923 (0.914-0.930) | 34 (30-39) |
+| hard steering, D2 timing proxy (about 248) | 538 to 482 | 0.925 (0.912-0.926) | 55 (31-58) |
+
+The box physical and split stages (unchanged code) read 0.99-1.01 of the reference in every population: that is the noise floor of the method. The wheelie timing-proxy population (about 6 steps per run) is too small for any conclusion and is not used.
+
+**Reading of the result.** The saving is about 30 us per step in every posture (about one microsecond per corner, 32 corners; the proxy populations also pay the activation work of more corners), repeatable in all 16 profiled runs and larger than its run-to-run spread, with no whole-step regression in any run. It is a small share of the step: the `box_contact` prepare is about 7-9 % of a step in these scenarios, so the whole-step effect is about 1 % (0.985-0.998), close to the spread of the whole-step runs of the less affected scenarios; the stage-level numbers above, not the whole-step ratio, are the evidence for this candidate. The candidate is retained under the rule of the assignment (stage improvement repeatable and above the spread, no material whole-step regression); it is not a significant frame-time gain by itself.
+
+**Limits.** Sandbox timing on one virtual CPU, not the owner's machine or an interactive run; per-class times come from the D1 timers (the same instrumentation in both worlds); the number of repetitions is 6 (whole step) and 4 (profiled), above the required minimum of 3 and below the target of 7; the box contact costs outside `prepare()` were not changed.
