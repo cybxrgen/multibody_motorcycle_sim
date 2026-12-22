@@ -16,8 +16,8 @@ extends "res://Simulation/Solver/contact_constraint.gd"
 ## When the geometry is unchanged the same corners are selected at every step.
 ##
 ## ---- Lifecycle ----
-## prepare() (once per fixed step, from the solver) re-seats the local anchors and the local normal, then lets the generic contact
-## build its rows. A slot that is inactive (separated, non-finite or invalid geometry) DISCARDS its carried impulses (reset_warm_start())
+## prepare() (once per fixed step, from the solver) re-seats the local anchors and the local normal (one evaluation of the corner geometry, which the
+## activation test then reuses), then lets the generic contact build its rows. A slot that is inactive (separated, non-finite or invalid geometry) DISCARDS its carried impulses (reset_warm_start())
 ## and adds no impulse, so a re-contact starts cold; no stale impulse survives a separation. Removing the body removes its slots
 ## (SimWorld.remove_body); invalid geometry makes validate() report errors, so SimWorld refuses to step instead of simulating it.
 ## The box's friction coefficient is re-read each step.
@@ -138,35 +138,43 @@ func is_touching() -> bool:
 
 ## Re-seats the anchors and the normal from the current pose. false (anchors untouched, geometry_valid = false) for invalid geometry.
 func refresh() -> bool:
+	return _refresh_geometry().valid
+
+
+## The body of refresh() (same effects, same order), returning the geometry that it computed from the current pose so that prepare() can use it for
+## the activation test (M2.5.4 Stage D3-3) instead of evaluating corner_geometry() a second time for the same pose. Nothing is stored between calls:
+## the returned Dictionary is a value for the caller's immediate use, so no geometry can outlive the pose it was computed from. The writes below
+## (refresh_count, geometry_valid, the anchors, the local normal, the friction) are not inputs of corner_geometry() (box, corner index, body B pose,
+## plane point and normal), so a second evaluation after them would return bit-identical values.
+func _refresh_geometry() -> Dictionary:
 	refresh_count += 1
 	var geometry: Dictionary = current_geometry()
 	geometry_valid = geometry.valid
 	if not geometry.valid:
-		return false
+		return geometry
 	var inv_a: Quaternion = body_a.orientation.inverse()
 	var inv_b: Quaternion = body_b.orientation.inverse()
 	local_anchor_a = inv_a * (geometry.ground_point - body_a.position)
 	local_anchor_b = inv_b * (geometry.corner_point - body_b.position)
 	local_normal_a = (inv_a * plane_normal).normalized()
 	friction = box.friction
-	return true
+	return geometry
 
 
 func prepare(dt: float, config) -> void:
-	var active: bool = box != null and box.is_valid() and refresh()
-	if active:
-		var geometry: Dictionary = current_geometry()
-		var approach: float = maxf(0.0, -plane_normal.dot(body_b.velocity_at_point(geometry.corner_point) - body_a.velocity_at_point(geometry.ground_point)))
-		active = geometry.gap <= activation_distance + approach * dt
-	if not active:
-		contact_active = false
-		reset_warm_start()
-		for row in rows:
-			row.effective_mass = 0.0
-			row.split_enabled = false
-		return
-	contact_active = true
-	super.prepare(dt, config)
+	if box != null and box.is_valid():
+		var geometry: Dictionary = _refresh_geometry()
+		if geometry.valid:
+			var approach: float = maxf(0.0, -plane_normal.dot(body_b.velocity_at_point(geometry.corner_point) - body_a.velocity_at_point(geometry.ground_point)))
+			if geometry.gap <= activation_distance + approach * dt:
+				contact_active = true
+				super.prepare(dt, config)
+				return
+	contact_active = false
+	reset_warm_start()
+	for row in rows:
+		row.effective_mass = 0.0
+		row.split_enabled = false
 
 
 func solve_iteration() -> void:

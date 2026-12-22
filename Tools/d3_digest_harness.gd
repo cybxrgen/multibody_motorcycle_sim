@@ -25,6 +25,8 @@ var hash_state: PackedByteArray = PackedByteArray()
 var inactive_hinge_row_visits: int = 0
 var hinge_row_visits: int = 0
 var aborted_steps: int = 0
+var box_active_slots: int = 0  # D3-3 coverage: slot-steps in which a box-ground corner was active
+var box_active_steps: int = 0
 
 func _is_basic(v) -> bool:
 	match typeof(v):
@@ -90,6 +92,15 @@ func _count_hinge_rows(asm) -> void:
 			if row.min_impulse == 0.0 and row.max_impulse == 0.0:
 				inactive_hinge_row_visits += 1
 
+func _count_box_slots(world) -> void:
+	var any: bool = false
+	for c in world.constraints:
+		if "corner_index" in c and "contact_active" in c and c.contact_active:
+			box_active_slots += 1
+			any = true
+	if any:
+		box_active_steps += 1
+
 func _initialize() -> void:
 	var scenario: String = "ride"
 	var steps_override: int = -1
@@ -101,7 +112,7 @@ func _initialize() -> void:
 	var injector = Injector.new(asm.chassis, asm.swingarm)
 	injector.victim = asm.chassis
 	world.add_constraint(injector)
-	var n: int = {"ride": 2400, "wheelie": 2400, "idle": 2400, "pid": 1800, "hardsteer": 1800, "random": 3000, "fault": 1500}.get(scenario, 1200)
+	var n: int = {"ride": 2400, "wheelie": 2400, "idle": 2400, "pid": 1800, "hardsteer": 1800, "random": 3000, "fault": 1500, "topple": 1500}.get(scenario, 1200)
 	if steps_override > 0: n = steps_override
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 20261204
@@ -138,6 +149,8 @@ func _initialize() -> void:
 				if i % 331 == 0 and i > 0:
 					C.set_mode([C.Mode.DISABLED, C.Mode.MANUAL, C.Mode.STEERING_ANGLE][rng.randi() % 3])
 					C.set_pid_setpoint(rng.randf_range(-0.3, 0.3))
+			"topple":
+				th = 0.0; st = 0.0
 			"fault":
 				th = 0.4; st = 0.3 if (i / 100) % 2 == 1 else 0.0
 				if i == 300 or i == 900:
@@ -148,8 +161,9 @@ func _initialize() -> void:
 			aborted_steps += 1
 			world.clear_numerical_fault()
 		_count_hinge_rows(asm)
+		_count_box_slots(world)
 		_chain(world)
 		if (i + 1) % 200 == 0:
 			print("%s step %d chain %s pos=%s" % [scenario, i + 1, hash_state.hex_encode(), asm.chassis.position])
-	print("%s FINAL chain %s steps=%d aborted=%d hinge_row_slots=%d inactive_hinge_row_slots=%d wall_ms=%d" % [scenario, hash_state.hex_encode(), n, aborted_steps, hinge_row_visits, inactive_hinge_row_visits, Time.get_ticks_msec() - t0])
+	print("%s FINAL chain %s steps=%d aborted=%d hinge_row_slots=%d inactive_hinge_row_slots=%d box_active_slots=%d box_active_steps=%d wall_ms=%d" % [scenario, hash_state.hex_encode(), n, aborted_steps, hinge_row_visits, inactive_hinge_row_visits, box_active_slots, box_active_steps, Time.get_ticks_msec() - t0])
 	quit(0)
