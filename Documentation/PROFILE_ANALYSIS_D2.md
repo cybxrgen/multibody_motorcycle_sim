@@ -737,3 +737,44 @@ Per row-iteration (rows plus aggregate, ns): straight f 961 to 989, r 974 to 1,0
 **Reading of the result.** The aggregate timer collapses as intended (about 100-125 us per step and wheel), but the normal-row time grows by almost the same amount: the saving expected from removing the second loop was only the loop overhead and the row indexing, while the per-row work that dominates the re-summation (reading the row's impulse, fetching its position, four multiply-adds in float64) is still done once per row per iteration, now inside the loop that also solves the row, together with an added bound test and counter. The measurements are consistent with most of the D2 aggregate sub-phase (section 6.3) being that per-row arithmetic and those property reads, not loop overhead (an interpretation of the numbers, not separately measured). No cell shows an improvement beyond its run-to-run spread; the whole step is slightly slower in every run. Under the retention rule (stage improvement repeatable and above the spread, no material whole-step regression) the candidate is not retained.
 
 **Limits.** Sandbox timing on one virtual CPU, not the owner's machine; whole-step medians are from the profiled runs (the same instrumentation in both worlds), a series with profiling off was not run; 4 repetitions per scenario (the minimum is 3); the `hardsteer` and `steerwin` scenarios were not measured for this candidate because the three measured workloads already agree; the second implementation rests on a single run. A different algorithm (not a rearrangement of the same per-row operations) is outside this candidate.
+
+## 16. D3-5: evidence study for Candidates 5 and 6 (no implementation)
+
+**Status:** evidence only; neither candidate is implemented and no file of `Simulation/` or `Tests/` changed. Base: `main` `f7d9a67` (PR #41 merged). Tool: `Tools/d3_5_evidence_benchmark.gd` (benchmark only). Agent-run on a sandbox: Intel Xeon 2.10 GHz, 1 vCPU, Ubuntu 24.04.5, Godot 4.7.stable.official.5b4e0cb0f headless; 7 repetitions, no other Godot process during the measurements; medians of per-run medians (range in brackets). **Request to the owner: authorisation to implement Candidate 6 (section 16.4); Candidate 5 is not requested now.**
+
+### 16.1 Workloads (1,200 measured steps per run after 200 warm-up; same trajectory with and without profiler in every run)
+
+| Per step (us unless stated) | Riding (`straight`) | Front unloaded (`wheelie`) | Bike down (`box`) |
+|---|---|---|---|
+| fixed step, no profiler | 4,173 (3,311-4,280) | 4,069 (3,938-4,238) | 3,551 (3,028-3,620) |
+| tyre sampling + row build, both wheels (timers) | 635 | 603 | 302 |
+| compressed samples (front + rear) | 27 + 22 | 26 + 22 | 0 + 9 |
+| hinge prepare / physical / split (timers) | 116 / 487 / 448 | 112 / 484 / 435 | 110 / 479 / 455 |
+| active hinge rows per iteration / of which angular-only (physical; split) | 22 / 10; 8 | 22 / 10; 8 | 22 / 10; 9 |
+
+High box workload (D2 timing proxy `box_contact.physical_us > 1,000`): the bike-down run has about 48 such steps per run (step 3,564 us; 9 compressed samples, hinge counts as above), the wheelie about 6 (too few to use). The proxy is a timing proxy, not proof of posture or active-corner count. Profiler overhead on this machine could not be resolved (`Tools/profile_overhead_benchmark.gd`, 3 repetitions: timers only -3 % with an 18 % spread, recording +16 %), so shares below use the uninstrumented step and the profiled stage times are approximate.
+
+### 16.2 Candidate 5: per-compressed-sample dictionaries (sampler and `soft_coefficients()`)
+
+Each compressed sample allocates two dictionaries per step: the 9-key sample (about 1,012 bytes of static memory) and the 2-key coefficient pair (about 564 bytes): about 98 / 96 / 18 allocations per step (about 77 KB per riding step), plus the containers. Isolated micro-benchmark of the same statements (28 samples; current against a float64 packed or inline form): storage and reads 41.2 to 5.4 us, coefficients 20.2 to 6.4 us, that is about 1.77 us saved per compressed sample at most. Upper bound per step: riding 87 us (2.1 %), wheelie 85 us (2.1 %), bike down and high-box proxy 16 us (0.45 %). The real `sample_compressed()` call costs about 152 (front, 30 compressed) and 141 us (rear, 22), dominated by the 432-sample loop, which this candidate does not touch.
+
+**Assessment:** measurable in riding and wheelie, negligible with the bike down. It needs a coordinated change of the sampler's return format, its consumers and the reference sampler tests, and a packed form must be float64 (a `PackedFloat32Array` would silently change values). Smaller bound and larger change than Candidate 6: **not requested now**; not rejected.
+
+### 16.3 Candidate 6: skip the zero linear-Jacobian terms of hinge rows
+
+Five of the eight hinge row types (two axis rows, motor, two limits) set `linear_a` and `linear_b` to `Vector3.ZERO` literally; the three anchor rows do not and are not eligible. Micro-benchmark on a real row of the running motorcycle against a benchmark-only angular variant: physical solve 995 to 564 ns (435 ns saved, run range 428-439), split solve 998 to 564 ns (426 ns, 342-448); over 20 iterations the two are bytewise equal on that ordinary row. Consistency check: the hinge physical stage is about 487 us for 22 rows x 20 iterations = 1.1 us per row solve. Calls per step (riding): 200 physical and 160 split. Upper bound: riding and wheelie 155 us (3.7-3.8 %), bike down 164 us (4.6 %). Warm start (also two linear updates) was not measured.
+
+**The variant as measured is not safe to ship.** The skipped operations are not always no-ops:
+- A non-finite body linear velocity: the general row computes `0 * inf = NaN` in `cdot`, giving a NaN impulse; the angular variant keeps a finite impulse.
+- A non-finite `delta`: the general update writes NaN into the linear velocities (`0 * inf`); the variant leaves them finite.
+- A `-0.0` linear velocity: the general update turns it into `+0.0`; the variant does not (bytes differ).
+These are the class of difference that needed two corrections in D3-2. Whether the step outcome (fault, abort, rollback) differs depends on the angular terms and the post-solve checks and was not established.
+
+**Assessment:** material: the largest remaining bounded item of the two, and the removed work is real operations (not moved, as in D3-4). The bound is from an isolated micro-benchmark; a guard will take part of it (D3-2's per-row guard measured about 65 ns; at that cost the net would be about 3 % in riding, an estimate), and only an in-process A/B can show the real effect.
+
+### 16.4 Proposed scope, equivalence plan and risks for Candidate 6 (needs owner authorisation)
+
+- **Scope:** a row method used only by `HingeJointConstraint` for its angular-only rows (selected when the rows are built in `_update_rows()`), for the physical and split solves; registration order and iteration order unchanged; anchor rows, warm start, other constraints and `ConstraintRow` unchanged. A guard that falls back to the general `solve()` whenever exact equality cannot be established: finite `delta`, finite linear velocities of both bodies, and the signed-zero case resolved (either shown unreachable with a test or handled by the fallback).
+- **Equivalence:** frozen reference of the hinge and row; bytewise comparison after every solver iteration (the D3-4 probe); motor on/off, limits active and violated, split pass, warm-start reset, break and re-seat paths; non-finite linear and angular velocities and impulses with fault, abort and rollback equality; zero and degenerate angular Jacobians; the whole-motorcycle digest (8 scenarios); defect injection (guard removed, anchor row treated as angular, stale row classification).
+- **Measurement:** in-process A/B with the hinges of the second world replaced by the frozen reference, riding, wheelie and bike down, profiling off and on, 7 repetitions; retain only if the hinge stage improvement exceeds the spread without whole-step regression.
+- **Risks:** hidden numerical faults (above); the guard may consume much of the gain; a larger row API; the gain is below the sandbox's step-time spread between processes, so only paired measurement can see it.
